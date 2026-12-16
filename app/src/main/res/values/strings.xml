@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NSG 网络识别</string>
+    <string name="module_description">在 NSG 右上角的「网络识别」菜单查看小区识别结果和依据、控制顶部识别条显示或清除识别缓存。</string>
+</resources>

@@ -1,0 +1,35 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace = 'com.nsgmod.networkid'
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = 'com.nsgmod.networkid'
+        minSdk = 23
+        targetSdk = 37
+        versionCode = 11
+        versionName = '1.1.9'
+    }
+
+    sourceSets {
+        main.java.srcDir '../core/src/main/java'
+        test.java.srcDir '../core/src/test/java'
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+dependencies {
+    compileOnly files('../libs/libxposed-api-102.jar')
+    testImplementation 'junit:junit:4.13.2'
+}
