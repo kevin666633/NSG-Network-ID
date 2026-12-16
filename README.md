@@ -1,6 +1,6 @@
 # NSG 网络识别（NSG Network ID）
 
-[![Version](https://img.shields.io/badge/version-1.2.0-blue)](#)
+[![Version](https://img.shields.io/badge/version-1.2.3-blue)](#)
 [![Android](https://img.shields.io/badge/Android-6.0%2B%20(API%2023)-green)](#)
 [![LSPosed](https://img.shields.io/badge/Xposed%20API-102-orange)](#)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
@@ -52,6 +52,7 @@
   - 期间命中特征即**先按现有证据展示初步结果与依据**，不再空白干等。
   - **顶部横幅不显示倒计时**（未匹配到特征前显示 `采集中`，匹配后直接显示设备商）。
   - **详情弹窗显示 `(Xs后确认)` 与剩余秒数提示**，满 10 秒后自动去掉倒计时并确认结果。
+- **信令不全与截断拦截**：实时 `NR-SA` 需至少收到 `SIB1` 与 1 条专用信令（`RRCSetup` / `RRCResume` / `UECapabilityEnquiry` / `RRCReconfiguration`），`NR-NSA` 需至少收到 1 条 NR 专用信令；缺少必要信令时 10 秒窗口内显示 `采集中`，满 10 秒后横幅显示 `信令不全` 且详情页隐藏 `5G识别依据` 并提示重新开关飞行模式（`TDD 配比`、`是否共享`、`广播 PLMN`、`异网漫游` 等确定字段仍正常显示；切基站与日志回放不受此限制）。对受行数限制、解码失败或结构被截断的异常信令包会直接拒收（不计入完整信令，也不触发缺字段误判），满 10 秒后横幅显示 `信令截断`。
 - 切换基站后仍按现有信令判断并展示，同时在详情页提示：`提示：已切换基站，结果不一定准确，请重新开关飞行模式。`
 - **4G LTE 与日志回放**直接识别，不受飞行模式门控限制。
 
@@ -95,9 +96,9 @@
 - 华为与大唐并列最高分 → 输出 `华为/大唐`。
 
 主要参考特征：
-- **华为**：能力查询最大载波数 / SUL 频段（如 n80/n81/n83）、SIB1 配置 SUL、RRC Setup PUCCH 偏移（`f2=1, f3=3`）、`p0-nominal=-100`（及 `p0-NominalWithGrant=-74`）、`msg1-FrequencyStart`（`8/11/13`）。
+- **华为**：能力查询同时含最大载波数与非 `n95/n98` 的 SUL 频段（如 `n80/n81/n83` 等）、SIB1 配置 SUL、RRC Setup PUCCH 偏移（`f2=1, f3=3`）、`p0-NominalWithGrant=-74`（`p0-nominal` 为 `-100` 或缺省）、`msg1-FrequencyStart`（`8/11/13`）。
 - **大唐**：`ims-EmergencySupport`、`useFullResumeID`、能力查询最大载波数且无 SUL、RRC Setup PUCCH 偏移（`f3=6`，其余为 `0`）、`p0=-100/-74`。
-- **中兴**：`p0` 组合（`-76` 与 `-96/-100/-104`）、RRC Setup PUCCH 偏移（`f1=-6, f2=7`）、`msg1-FrequencyStart`（`1/2/4`）、SIB1 `ranac`、能力查询频段组合。
+- **中兴**：`p0` 组合（`-76` 与 `-96/-100/-104`）、RRC Setup PUCCH 偏移（`f1=-6, f2=7`）、`msg1-FrequencyStart`（`1/2/4`）、SIB1 `ranac`、能力查询频段组合、能力查询 SUL 仅含 `n95+n98`（不含其他 SUL 频段）。
 - **爱立信**：`pdcch-DMRS-ScramblingID = PCI + 1008`、MFBI 频段（`n14+n28` / `n41+n90`）、`omitEN-DC=true`、RRC Setup 无 PUCCH 功控、PUSCH 完全补偿路损（`alpha1` 及低 `p0`）、SR 使用 PUCCH 资源 31、PUCCH 资源集（集 0 `0-7` / 集 1 `8-9`）、ZP-CSI-RS 编号（`12/13/16-23`）、Beta 偏移（`8/10/7`）、SRS 配置（`comb2` / 位置 4 / `seqId 0`）、MAC 参数组合、SSB 单波束、仅非周期 CSI 且未开 `timeRestriction`、允许 RRC 分段。
 - **诺基亚**：`p0=-110/-100`、能力查询含 `n26/n65`、允许 RRC 分段。
 
@@ -120,7 +121,7 @@
 - **宿主应用**：Network Signal Guru（`com.qtrun.QuickTest`）
 
 ### 安装步骤
-1. 安装 `NSG-Network-ID-1.2.0.apk`（同签名旧版可直接覆盖升级；模块无桌面图标）。
+1. 安装 `NSG-Network-ID-1.2.3.apk`（同签名旧版可直接覆盖升级；模块无桌面图标）。
 2. 在 LSPosed 中启用 **「NSG 网络识别」**，作用域仅勾选 **Network Signal Guru（`com.qtrun.QuickTest`）**。
 3. 如同时安装了其他带网络识别功能的旧模块，请先在 LSPosed 中停用以免重复显示；其他不含识别功能的 NSG 模块可正常共存。
 4. 强行停止 NSG，重新打开并开始测试或回放日志即可。
@@ -129,7 +130,9 @@
 - `请开关飞行模式`：实时 5G 尚未执行飞行模式重入网（或切基站后暂未匹配到任何特征）。
 - `飞行中,请关闭`：当前处于飞行模式，等待关闭。
 - `等待5G入网`：已关闭飞行模式，等待重新驻留 5G 小区。
-- `采集中`：处于飞行后 10 秒窗口内，尚未匹配到设备商特征（点开详情可看剩余秒数）。
+- `采集中`：处于飞行后 10 秒窗口内，尚未匹配到设备商特征或必要信令尚不完整（点开详情可看剩余秒数）。
+- `信令不全`：飞行后 10 秒窗口结束仍缺少必要 5G 信令，暂不输出设备商结论，建议重新开关飞行模式重试。
+- `信令截断`：检测到单条 5G 信令存在解码失败、受行数限制或结构被截断，暂不输出设备商结论，请检查 NSG 能否查看完整信令详情并重新开关飞行模式。
 - `未识别`：10 秒窗口结束仍未匹配到设备商特征，可再次开关飞行模式重试。
 
 ---
@@ -138,7 +141,7 @@
 
 模块按 `HeaderCGIFragment` 更新方法签名、视图层次和 `DataSource` 接口动态匹配宿主，**不按 NSG 版本号硬编码放行**；仅在 `cgi_fragment` 之后、`viewpager` 之前插入顶部横幅，未找到合适位置时仍可通过右上角菜单查看。
 
-以下 NSG APK 在原有 1.1.0 兼容检查中通过了结构检查与 Android 14 模拟器验证（`1.2.0` 真机验证请以实际安装设备为准）：
+以下 NSG APK 在原有 1.1.0 兼容检查中通过了结构检查与 Android 14 模拟器验证（`1.2.3` 真机验证请以实际安装设备为准）：
 
 | NSG APK | 更新方法 | 普通 / 高级模式菜单回调与布局 |
 | --- | --- | --- |
@@ -171,7 +174,7 @@ nsg-network-id/
 ```
 
 - 调试包：`app/build/outputs/apk/debug/app-debug.apk`
-- 发布包默认未签名；如有已有签名材料，执行 `.\tools\sign-release.ps1`（输出至 `app/build/outputs/apk/release/NSG-Network-ID-1.2.0.apk`）。
+- 发布包默认未签名；如有已有签名材料，执行 `.\tools\sign-release.ps1`（输出至 `app/build/outputs/apk/release/NSG-Network-ID-1.2.3.apk`）。
 - 首次自行签名可运行 `.\tools\sign-release.ps1 -CreateKey`，密钥将保存在本机 `.signing/`（口令由 Windows DPAPI 保护，请注意妥善保管且勿提交至仓库）。不同签名不能覆盖安装。
 
 ---

@@ -282,8 +282,8 @@ public class HostBindingsTest {
         // Before airplane toggle on live NR-SA -> WAIT_AIRPLANE, hides vendor
         FlightGate.Decision d0 = gate.evaluate("NR-SA", "NR:627264:209", false, 1000L);
         assertEquals(FlightGate.State.WAIT_AIRPLANE, d0.state);
-        assertTrue(d0.hideNrVendor());
-        assertEquals("请开关飞行模式", d0.placeholder());
+        assertTrue(d0.hideNrVendor(true));
+        assertEquals("请开关飞行模式", d0.placeholder(true));
         assertNull(d0.vendorSuffix());
 
         // Toggle airplane mode ON -> AIRPLANE_ON
@@ -291,26 +291,28 @@ public class HostBindingsTest {
         assertFalse(gate.onAirplaneMode(true, 1100L));
         FlightGate.Decision dOn = gate.evaluate("NR-SA", null, false, 1200L);
         assertEquals(FlightGate.State.AIRPLANE_ON, dOn.state);
-        assertEquals("飞行中,请关闭", dOn.placeholder());
+        assertEquals("飞行中,请关闭", dOn.placeholder(true));
 
         // Toggle airplane mode OFF -> WAIT_CAMP while nrCellKey == null
         assertFalse(gate.onAirplaneMode(false, 2000L));
         FlightGate.Decision dWait = gate.evaluate("NR-SA", null, false, 2200L);
         assertEquals(FlightGate.State.WAIT_CAMP, dWait.state);
-        assertEquals("等待5G入网", dWait.placeholder());
+        assertEquals("等待5G入网", dWait.placeholder(true));
 
         // Camp on NR:627264:209 at t=3000 -> COLLECTING 10s (provisional vendor + evidence shown)
         FlightGate.Decision dc1 = gate.evaluate("NR-SA", "NR:627264:209", false, 3000L);
         assertEquals(FlightGate.State.COLLECTING, dc1.state);
         assertEquals(10, dc1.remainingSeconds);
-        assertFalse(dc1.hideNrVendor());
-        assertEquals("采集中", dc1.placeholder());
+        assertFalse(dc1.hideNrVendor(true));
+        assertTrue(dc1.hideNrVendor(false));
+        assertEquals("采集中", dc1.placeholder(true));
+        assertEquals("采集中", dc1.placeholder(false));
         assertEquals("(10s后确认)", dc1.vendorSuffix());
-        String collectVendorNote = dc1.detailNote(true);
+        String collectVendorNote = dc1.detailNote(true, true);
         assertNotNull(collectVendorNote);
         assertTrue(collectVendorNote.contains("10 秒后确认"));
         assertFalse(collectVendorNote.contains("RRC重配"));
-        String collectWaitNote = dc1.detailNote(false);
+        String collectWaitNote = dc1.detailNote(false, true);
         assertNotNull(collectWaitNote);
         assertTrue(collectWaitNote.contains("10 秒后确认"));
         assertFalse(collectWaitNote.contains("RRC重配"));
@@ -320,11 +322,11 @@ public class HostBindingsTest {
         provisional.nrEvidence.add("p0-nominal=-100");
         provisional.nrReconfigCount = 2;
         assertEquals("设备方:华为",
-                provisional.formatCompactSummary("NR-SA", dc1.hideNrVendor(), dc1.placeholder()));
+                provisional.formatCompactSummary("NR-SA", dc1.hideNrVendor(true), dc1.placeholder(true)));
         assertEquals("设备方:华为",
-                provisional.formatCompactSummary("NR-NSA", dc1.hideNrVendor(), dc1.placeholder()));
+                provisional.formatCompactSummary("NR-NSA", dc1.hideNrVendor(true), dc1.placeholder(true)));
         List<String> provisionalDetails = provisional.formatDetailLines(
-                "NR-SA", dc1.hideNrVendor(), dc1.placeholder(), collectVendorNote, dc1.vendorSuffix());
+                "NR-SA", dc1.hideNrVendor(true), dc1.placeholder(true), collectVendorNote, dc1.vendorSuffix());
         assertTrue(provisionalDetails.contains("5G设备商：华为(10s后确认)"));
         assertTrue(provisionalDetails.contains(collectVendorNote));
         assertTrue(provisionalDetails.contains("5G识别依据："));
@@ -333,12 +335,29 @@ public class HostBindingsTest {
             assertFalse(line.contains("RRC重配"));
         }
 
+        // During COLLECTING with incomplete signaling -> hides vendor & evidence, keeps TDD
+        NetworkIdEngine.ResultSnapshot collectIncomplete = new NetworkIdEngine.ResultSnapshot(
+                null, "华为", "8:2", null, null, null, null, null, null, null);
+        collectIncomplete.nrEvidence.add("p0-WithGrant=-74");
+        assertEquals("设备方:采集中  tdd配比:8:2",
+                collectIncomplete.formatCompactSummary("NR-SA", dc1.hideNrVendor(false), dc1.placeholder(false)));
+        String collectIncompleteNote = dc1.detailNote(true, false);
+        assertEquals("正在采集飞行后信令，10 秒后确认。", collectIncompleteNote);
+        List<String> collectIncompleteDetails = collectIncomplete.formatDetailLines(
+                "NR-SA", dc1.hideNrVendor(false), dc1.placeholder(false), collectIncompleteNote, dc1.vendorSuffix());
+        assertTrue(collectIncompleteDetails.contains("5G设备商：采集中"));
+        assertTrue(collectIncompleteDetails.contains(collectIncompleteNote));
+        for (String line : collectIncompleteDetails) {
+            assertFalse(line.contains("华为"));
+            assertFalse(line.contains("5G识别依据："));
+        }
+
         NetworkIdEngine.ResultSnapshot collectingNoVendor = new NetworkIdEngine.ResultSnapshot(
                 null, null, null, null, null, null, null, null, null, null);
         assertEquals("设备方:采集中",
-                collectingNoVendor.formatCompactSummary("NR-SA", dc1.hideNrVendor(), dc1.placeholder()));
+                collectingNoVendor.formatCompactSummary("NR-SA", dc1.hideNrVendor(true), dc1.placeholder(true)));
         List<String> collectingNoVendorDetails = collectingNoVendor.formatDetailLines(
-                "NR-SA", dc1.hideNrVendor(), dc1.placeholder(), collectWaitNote, dc1.vendorSuffix());
+                "NR-SA", dc1.hideNrVendor(true), dc1.placeholder(true), collectWaitNote, dc1.vendorSuffix());
         assertTrue(collectingNoVendorDetails.contains("5G设备商：采集中"));
         assertTrue(collectingNoVendorDetails.contains(collectWaitNote));
         assertFalse(collectingNoVendorDetails.contains("5G识别依据："));
@@ -356,44 +375,71 @@ public class HostBindingsTest {
         // At t=19000 (10s after bounce) -> READY
         FlightGate.Decision dReady = gate.evaluate("NR-SA", "NR:504990:100", false, 19000L);
         assertEquals(FlightGate.State.READY, dReady.state);
-        assertFalse(dReady.hideNrVendor());
+        assertFalse(dReady.hideNrVendor(true));
+        assertTrue(dReady.hideNrVendor(false));
+        assertEquals("未识别", dReady.placeholder(true));
+        assertEquals("信令不全", dReady.placeholder(false));
         assertNull(dReady.vendorSuffix());
-        assertNull(dReady.detailNote(true));
-        assertNotNull(dReady.detailNote(false));
+        assertNull(dReady.detailNote(true, true));
+        assertNotNull(dReady.detailNote(false, true));
+
+        // READY with incomplete signaling -> "信令不全" + keeps TDD/sharing, hides vendor & evidence
+        NetworkIdEngine.ResultSnapshot readyIncomplete = new NetworkIdEngine.ResultSnapshot(
+                null, "爱立信", "8:2", null, null, null, null, null, null, null);
+        readyIncomplete.shared = "是";
+        readyIncomplete.nrEvidence.add("PDCCH扰码=PCI+1008 (1019)");
+        assertEquals("设备方:信令不全  tdd配比:8:2  是否共享:是",
+                readyIncomplete.formatCompactSummary("NR-SA", dReady.hideNrVendor(false), dReady.placeholder(false)));
+        String readyIncompleteNote = dReady.detailNote(true, false);
+        assertNotNull(readyIncompleteNote);
+        assertTrue(readyIncompleteNote.contains("信令不全"));
+        assertTrue(readyIncompleteNote.contains("请重新开关飞行模式"));
+        List<String> readyIncompleteDetails = readyIncomplete.formatDetailLines(
+                "NR-SA", dReady.hideNrVendor(false), dReady.placeholder(false), readyIncompleteNote, dReady.vendorSuffix());
+        assertTrue(readyIncompleteDetails.contains("5G设备商：信令不全"));
+        assertTrue(readyIncompleteDetails.contains(readyIncompleteNote));
+        assertTrue(readyIncompleteDetails.contains("是否共享：是"));
+        for (String line : readyIncompleteDetails) {
+            assertFalse(line.contains("爱立信"));
+            assertFalse(line.contains("5G识别依据："));
+        }
 
         // Moving to a brand-new NR cell after READY -> SWITCHED (uses existing signaling + details warning)
         FlightGate.Decision dNew = gate.evaluate("NR-SA", "NR:504990:200", false, 20000L);
         assertEquals(FlightGate.State.SWITCHED, dNew.state);
-        assertFalse(dNew.hideNrVendor());
+        assertFalse(dNew.hideNrVendor(true));
+        assertFalse(dNew.hideNrVendor(false));
         assertNull(dNew.vendorSuffix());
-        String switchedNote = dNew.detailNote(true);
+        String switchedNote = dNew.detailNote(true, true);
         assertNotNull(switchedNote);
         assertTrue(switchedNote.contains("不一定准确"));
         assertTrue(switchedNote.contains("请重新开关飞行模式"));
 
         NetworkIdEngine.ResultSnapshot withVendor = new NetworkIdEngine.ResultSnapshot(
                 null, "华为", null, null, null, null, null, null, null, null);
-        assertEquals("设备方:华为", withVendor.formatCompactSummary("NR-SA", dNew.hideNrVendor(), dNew.placeholder()));
+        assertEquals("设备方:华为", withVendor.formatCompactSummary("NR-SA", dNew.hideNrVendor(true), dNew.placeholder(true)));
         List<String> switchedDetails = withVendor.formatDetailLines(
-                "NR-SA", dNew.hideNrVendor(), dNew.placeholder(), switchedNote);
+                "NR-SA", dNew.hideNrVendor(true), dNew.placeholder(true), switchedNote);
         assertTrue(switchedDetails.contains("5G设备商：华为"));
         assertTrue(switchedDetails.contains(switchedNote));
 
         NetworkIdEngine.ResultSnapshot noVendor = new NetworkIdEngine.ResultSnapshot(
                 null, null, null, null, null, null, null, null, null, null);
-        assertEquals("设备方:请开关飞行模式", noVendor.formatCompactSummary("NR-SA", dNew.hideNrVendor(), dNew.placeholder()));
+        assertEquals("设备方:请开关飞行模式", noVendor.formatCompactSummary("NR-SA", dNew.hideNrVendor(true), dNew.placeholder(true)));
 
         // Returning to ready cell -> READY without warning; after gate.reset() -> WAIT_AIRPLANE
         FlightGate.Decision dBack = gate.evaluate("NR-SA", "NR:504990:100", false, 20500L);
         assertEquals(FlightGate.State.READY, dBack.state);
-        assertNull(dBack.detailNote(true));
+        assertNull(dBack.detailNote(true, true));
 
         gate.reset();
         assertEquals(FlightGate.State.WAIT_AIRPLANE, gate.evaluate("NR-SA", "NR:504990:200", false, 20600L).state);
 
         // LTE and log replay bypass the gate
         assertEquals(FlightGate.State.BYPASS, gate.evaluate("LTE", null, false, 21000L).state);
-        assertEquals(FlightGate.State.BYPASS, gate.evaluate("NR-SA", "NR:504990:200", true, 21000L).state);
+        FlightGate.Decision dReplay = gate.evaluate("NR-SA", "NR:504990:200", true, 21000L);
+        assertEquals(FlightGate.State.BYPASS, dReplay.state);
+        assertFalse(dReplay.hideNrVendor(false));
 
         // Verify NetworkScanner.resetForFlight(minKey) ignores pre-flight key <= 100 and ingests key == 110
         HostBindings host = bindings();
@@ -422,5 +468,143 @@ public class HostBindingsTest {
                         + "dl-dcch -> c1 -> rrcReconfiguration\n pdcch-DMRS-ScramblingID : 1019\n");
         NetworkIdEngine.CellContext mergedCtx = rPost.forPacket(110L, n41Pkt, rPost.header("NR-SA"));
         assertEquals(Integer.valueOf(504990), mergedCtx.nrArfcn);
+    }
+
+    @Test public void testTruncatedAndLineCappedScannerAndFlightGate() throws Exception {
+        // 1. Exact 20-line trailing-newline detection
+        StringBuilder sb20 = new StringBuilder();
+        for (int i = 0; i < 20; i++) {
+            sb20.append("line ").append(i).append(" : val\n");
+        }
+        assertTrue(NetworkScanner.isNsgLineCapped(sb20.toString()));
+        assertFalse(NetworkScanner.isNsgLineCapped(sb20.toString().trim())); // no trailing \n
+        assertFalse(NetworkScanner.isNsgLineCapped(sb20.toString() + "line 20 : val\n")); // 21 lines
+
+        StringBuilder sb19 = new StringBuilder();
+        for (int i = 0; i < 19; i++) {
+            sb19.append("line ").append(i).append(" : val\n");
+        }
+        assertFalse(NetworkScanner.isNsgLineCapped(sb19.toString()));
+
+        // 2. NetworkScanner rejects 20-line capped SIB1 and RRCSetup
+        String cappedSib1 =
+                "NR5G RRC OTA Packet\n"
+                        + " Version : 28\n"
+                        + " NR RRC Release : 18.2.0\n"
+                        + " Physical Cell Id : 11\n"
+                        + " NR Global Cell Identity : 0x064f000a0e437003\n"
+                        + " Frequency : 504990\n"
+                        + " Sfn : 393256\n"
+                        + " Pdu Number : BCCH_DL_SCH\n"
+                        + "bcch-dl-sch -> c1 -> systemInformationBlockType1\n"
+                        + " cellAccessRelatedInfo\n"
+                        + "  plmn-IdentityInfoList\n"
+                        + "   [0]\n"
+                        + "    plmn-IdentityList\n"
+                        + "     [0]\n"
+                        + "      mcc\n"
+                        + "       [0] : 4\n"
+                        + "       [1] : 6\n"
+                        + "       [2] : 0\n"
+                        + "      mnc\n"
+                        + "       [0] : 0\n";
+        assertTrue(NetworkScanner.isNsgLineCapped(cappedSib1));
+
+        String cappedRrcSetup =
+                "NR5G RRC OTA Packet\n"
+                        + " Version : 28\n"
+                        + " NR RRC Release : 18.2.0\n"
+                        + " Physical Cell Id : 11\n"
+                        + " NR Global Cell Identity : 0x064f000a0e437003\n"
+                        + " Frequency : 504990\n"
+                        + " Sfn : 393257\n"
+                        + " Pdu Number : DL_CCCH\n"
+                        + "dl-ccch -> c1 -> rrcSetup\n"
+                        + " rrc-TransactionIdentifier : 0\n"
+                        + " criticalExtensions -> rrcSetup\n"
+                        + "  radioBearerConfig\n"
+                        + "   srb-ToAddModList\n"
+                        + "    [0]\n"
+                        + "     srb-Identity : 1\n"
+                        + "  masterCellGroup\n"
+                        + "   cellGroupId : 0\n"
+                        + "   rlc-BearerToAddModList\n"
+                        + "    [0]\n"
+                        + "     logicalChannelIdentity : 1\n";
+        assertTrue(NetworkScanner.isNsgLineCapped(cappedRrcSetup));
+
+        HostBindings host = bindings();
+        DataSource ds = new DataSource();
+        ds.add(0, "Common::Radio::Radio_Technology_Mode", 1, 4096);
+        ds.add(0, "NR5G::Serving_Cell::NR_ARFCN_SSB", 1, 504990);
+        ds.add(0, "NR5G::Serving_Cell::NR_PCI", 1, 11);
+        ds.add(0, TITLE, 100, "SIB1");
+        ds.details.put(100L, cappedSib1);
+        ds.add(0, TITLE, 101, "RRCSetup");
+        ds.details.put(101L, cappedRrcSetup);
+
+        NetworkScanner scanner = new NetworkScanner(host);
+        CellReader reader = new CellReader(host, ds, 0, 105);
+        scanner.update(reader, "", 1000L);
+        scanner.scan(reader, 1000L, true, () -> true);
+        NetworkIdEngine.ResultSnapshot snap = scanner.result();
+        assertNull(snap.nrVendor);
+        assertFalse(snap.hasSufficientNrSignaling("NR-SA"));
+        assertTrue(snap.hasTruncatedNrSignaling);
+
+        // 3. Structural OTA truncation (15-line SIB1 missing servingCellConfigCommon, RRCSetup missing masterCellGroup)
+        String shortOtaSib1 =
+                "NR5G RRC OTA Packet\n"
+                        + " Physical Cell Id : 11\n"
+                        + " Pdu Number : BCCH_DL_SCH\n"
+                        + "bcch-dl-sch -> c1 -> systemInformationBlockType1\n"
+                        + " cellAccessRelatedInfo\n"
+                        + "  plmn-IdentityInfoList\n"
+                        + "   [0]\n"
+                        + "    cellIdentity : '0001'B\n";
+        assertTrue(NetworkScanner.isNsgOtaStructurallyTruncated(shortOtaSib1,
+                SignalingParser.parse("SIB1", shortOtaSib1)));
+
+        String shortOtaSetup =
+                "NR5G RRC OTA Packet\n"
+                        + " Physical Cell Id : 11\n"
+                        + " Pdu Number : DL_CCCH\n"
+                        + "dl-ccch -> c1 -> rrcSetup\n"
+                        + " radioBearerConfig\n"
+                        + "  srb-Identity : 1\n";
+        assertTrue(NetworkScanner.isNsgOtaStructurallyTruncated(shortOtaSetup,
+                SignalingParser.parse("RRCSetup", shortOtaSetup)));
+
+        String completeOtaSib1 = cappedSib1
+                + "       [1] : 0\n"
+                + " servingCellConfigCommon\n"
+                + "  p0-NominalWithGrant : -74\n";
+        assertFalse(NetworkScanner.isNsgLineCapped(completeOtaSib1));
+        assertFalse(NetworkScanner.isNsgOtaStructurallyTruncated(completeOtaSib1,
+                SignalingParser.parse("SIB1", completeOtaSib1)));
+
+        // 4. FlightGate Decision strings for truncated signaling
+        FlightGate.Decision dReady = new FlightGate.Decision(FlightGate.State.READY, 0, 0L);
+        assertTrue(dReady.hideNrVendor(false));
+        assertEquals("信令截断", dReady.placeholder(false, true));
+        assertEquals("信令不全", dReady.placeholder(false, false));
+        String readyTruncNote = dReady.detailNote(false, false, true);
+        assertNotNull(readyTruncNote);
+        assertTrue(readyTruncNote.contains("被截断"));
+        assertFalse(dReady.hideNrVendor(true));
+        assertEquals("未识别", dReady.placeholder(true, true));
+
+        FlightGate.Decision dSwitched = new FlightGate.Decision(FlightGate.State.SWITCHED, 0, 0L);
+        assertEquals("信令截断", dSwitched.placeholder(false, true));
+        String switchedTruncNote = dSwitched.detailNote(false, false, true);
+        assertNotNull(switchedTruncNote);
+        assertTrue(switchedTruncNote.contains("被截断"));
+
+        FlightGate.Decision dBypass = new FlightGate.Decision(FlightGate.State.BYPASS, 0, 0L);
+        assertEquals("信令截断", dBypass.placeholder(false, true));
+        assertNull(dBypass.placeholder(true, true));
+        String bypassTruncNote = dBypass.detailNote(false, false, true);
+        assertNotNull(bypassTruncNote);
+        assertTrue(bypassTruncNote.contains("被截断"));
     }
 }

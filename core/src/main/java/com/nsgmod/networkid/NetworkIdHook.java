@@ -118,7 +118,10 @@ public final class NetworkIdHook {
                     if (s != null && fromHost && result instanceof String
                             && chain.getThisObject() == s.source.get()) {
                         long key = (long) chain.getArg(0);
-                        worker.post(() -> detail(s, key, (String) result));
+                        int maxLines = (int) chain.getArg(1);
+                        if (maxLines <= 0) {
+                            worker.post(() -> detail(s, key, (String) result));
+                        }
                     }
                 } catch (Throwable t) {
                     reportFailure(t);
@@ -341,9 +344,11 @@ public final class NetworkIdHook {
         if (session != s) return;
         ResultSnapshot result = s.scanner.result();
         String rat = s.scanner.rat();
-        boolean hideNr = d != null && d.hideNrVendor();
-        String placeholder = d != null ? d.placeholder() : null;
-        String detailNote = d != null ? d.detailNote(result.nrVendor != null) : null;
+        boolean sufficientNr = result != null && result.hasSufficientNrSignaling(rat);
+        boolean truncatedNr = result != null && result.hasTruncatedNrSignaling;
+        boolean hideNr = d != null && d.hideNrVendor(sufficientNr);
+        String placeholder = d != null ? d.placeholder(sufficientNr, truncatedNr) : null;
+        String detailNote = d != null ? d.detailNote(result != null && result.nrVendor != null, sufficientNr, truncatedNr) : null;
         String suffix = d != null ? d.vendorSuffix() : null;
         main.post(() -> {
             try {

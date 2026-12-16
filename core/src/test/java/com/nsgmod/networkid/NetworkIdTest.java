@@ -307,6 +307,69 @@ public class NetworkIdTest {
     // -----------------------------------------------------------------------
 
     @Test
+    public void testZteOnlyN95N98SulBandRule() {
+        // 1. n28+n41+n79+n95+n98 (only n95+n98 SUL) -> confirmed 中兴
+        NetworkIdEngine eZte1 = new NetworkIdEngine();
+        CellContext cZte1 = new CellContext("46000", null, null, 504990, 580);
+        eZte1.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  frequencyBandListFilter\n"
+                        + "    bandNR : 28\n    bandNR : 41\n    bandNR : 79\n"
+                        + "    bandNR : 95\n    bandNR : 98\n"), cZte1);
+        ResultSnapshot sZte1 = eZte1.getResult(cZte1);
+        assertEquals("中兴", sZte1.nrVendor);
+        assertTrue(sZte1.nrEvidence.contains("能力查询SUL仅含n95+n98"));
+        assertTrue(String.join("\n", sZte1.nrEvidence).contains("n28+n41+n79"));
+
+        // 2. n1+n78+n95+n98 with maxCarriersRequestedDL -> confirmed 中兴
+        NetworkIdEngine eZte2 = new NetworkIdEngine();
+        CellContext cZte2 = new CellContext("46001", null, null, 627264, 581);
+        eZte2.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n"
+                        + "    bandNR : 1\n    bandNR : 78\n    bandNR : 95\n    bandNR : 98\n"), cZte2);
+        ResultSnapshot sZte2 = eZte2.getResult(cZte2);
+        assertEquals("中兴", sZte2.nrVendor);
+        assertTrue(sZte2.nrEvidence.contains("能力查询SUL仅含n95+n98"));
+
+        // 3. Extra SUL n80 alongside n95+n98: without maxCarriers -> null; with maxCarriers -> 华为
+        NetworkIdEngine eExtra = new NetworkIdEngine();
+        CellContext cExtra = new CellContext("46000", null, null, 504990, 582);
+        eExtra.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  frequencyBandListFilter\n"
+                        + "    bandNR : 28\n    bandNR : 41\n    bandNR : 79\n"
+                        + "    bandNR : 80\n    bandNR : 95\n    bandNR : 98\n"), cExtra);
+        assertNull(eExtra.getResult(cExtra).nrVendor);
+        eExtra.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n"), cExtra);
+        assertEquals("华为", eExtra.getResult(cExtra).nrVendor);
+
+        // 4. Split enquiry: n95 alone -> null; +n98 -> 中兴; +n83 -> null; +maxCarriers -> 华为
+        NetworkIdEngine eSplit = new NetworkIdEngine();
+        CellContext cSplit = new CellContext("46000", null, null, 504990, 583);
+        eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 95\n"), cSplit);
+        assertNull(eSplit.getResult(cSplit).nrVendor);
+        eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 98\n"), cSplit);
+        assertEquals("中兴", eSplit.getResult(cSplit).nrVendor);
+        eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 83\n"), cSplit);
+        assertNull(eSplit.getResult(cSplit).nrVendor);
+        eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n"), cSplit);
+        assertEquals("华为", eSplit.getResult(cSplit).nrVendor);
+
+        // 5. n95+n98 still suppresses Datang's no-SUL scoring
+        NetworkIdEngine eNoDt = new NetworkIdEngine();
+        CellContext cNoDt = new CellContext("46000", null, null, 504990, 584);
+        eNoDt.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  ims-EmergencySupport : true\n"), cNoDt);
+        eNoDt.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n"
+                        + "    bandNR : 95\n    bandNR : 98\n"), cNoDt);
+        assertEquals("中兴", eNoDt.getResult(cNoDt).nrVendor);
+    }
+
+    @Test
     public void testWeakCluesAloneYieldSuspectedVendor() {
         String[][] weakSib1Cases = {
                 {"servingCellConfigCommon\n  ranac : 12\n", "疑似中兴"},
@@ -314,7 +377,7 @@ public class NetworkIdTest {
                 {"servingCellConfigCommon\n  ims-EmergencySupport : true\n", "疑似大唐"},
                 {"servingCellConfigCommon\n  msg1-FrequencyStart : 11\n", "疑似华为"},
                 {"servingCellConfigCommon\n  msg1-FrequencyStart : 2\n", "疑似中兴"},
-                {"servingCellConfigCommon\n  p0-nominal : -100\n", "疑似华为"}
+                {"servingCellConfigCommon\n  p0-NominalWithGrant : -74\n", "疑似华为"}
         };
         for (int i = 0; i < weakSib1Cases.length; i++) {
             NetworkIdEngine engine = new NetworkIdEngine();
@@ -364,12 +427,55 @@ public class NetworkIdTest {
                 "servingCellConfigCommon\n  supplementaryUplink : {}\n"), cSibSul);
         assertEquals("华为", eSibSul.getResult(cSibSul).nrVendor);
 
-        // UECapabilityEnquiry with SUL band (n80) alone -> confirmed 华为
+        // UECapabilityEnquiry with SUL band (n80) alone (no maxCarriers) -> null; with maxCarriers -> 华为
         NetworkIdEngine eCapSul = new NetworkIdEngine();
         CellContext cCapSul = new CellContext("46000", null, null, 504990, 113);
         eCapSul.ingest(SignalingParser.parse("UECapabilityEnquiry",
                 "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 80\n"), cCapSul);
+        assertNull(eCapSul.getResult(cCapSul).nrVendor);
+        eCapSul.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n"), cCapSul);
         assertEquals("华为", eCapSul.getResult(cCapSul).nrVendor);
+
+        // Huawei p0 semantics: p0-nominal=-100 alone -> null; p0-NominalWithGrant=-74 alone -> 疑似华为
+        NetworkIdEngine eHwP0Only = new NetworkIdEngine();
+        CellContext cHwP0Only = new CellContext("46000", null, null, 504990, 116);
+        eHwP0Only.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  p0-nominal : -100\n"), cHwP0Only);
+        assertNull(eHwP0Only.getResult(cHwP0Only).nrVendor);
+
+        NetworkIdEngine eHwGrantOnly = new NetworkIdEngine();
+        CellContext cHwGrantOnly = new CellContext("46000", null, null, 504990, 117);
+        eHwGrantOnly.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  p0-NominalWithGrant : -74\n"), cHwGrantOnly);
+        ResultSnapshot sHwGrantOnly = eHwGrantOnly.getResult(cHwGrantOnly);
+        assertEquals("疑似华为", sHwGrantOnly.nrVendor);
+        assertTrue(sHwGrantOnly.nrEvidence.contains("p0-WithGrant=-74"));
+        assertFalse(sHwGrantOnly.nrEvidence.contains("p0-nominal=-100"));
+
+        NetworkIdEngine eHwMismatchP0 = new NetworkIdEngine();
+        CellContext cHwMismatchP0 = new CellContext("46000", null, null, 504990, 118);
+        eHwMismatchP0.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  p0-nominal : -76\n  p0-NominalWithGrant : -74\n"), cHwMismatchP0);
+        assertNull(eHwMismatchP0.getResult(cHwMismatchP0).nrVendor);
+
+        NetworkIdEngine eHwFullP0 = new NetworkIdEngine();
+        CellContext cHwFullP0 = new CellContext("46000", null, null, 504990, 119);
+        eHwFullP0.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  p0-nominal : -100\n  p0-NominalWithGrant : -74\n  msg1-FrequencyStart : 11\n"),
+                cHwFullP0);
+        ResultSnapshot sHwFullP0 = eHwFullP0.getResult(cHwFullP0);
+        assertEquals("疑似华为", sHwFullP0.nrVendor);
+        assertTrue(sHwFullP0.nrEvidence.contains("p0-nominal=-100, p0-WithGrant=-74"));
+
+        NetworkIdEngine eHwNoNominal = new NetworkIdEngine();
+        CellContext cHwNoNominal = new CellContext("46000", null, null, 504990, 129);
+        eHwNoNominal.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  p0-NominalWithGrant : -74\n  msg1-FrequencyStart : 11\n"),
+                cHwNoNominal);
+        ResultSnapshot sHwNoNominal = eHwNoNominal.getResult(cHwNoNominal);
+        assertEquals("华为", sHwNoNominal.nrVendor);
+        assertTrue(sHwNoNominal.nrEvidence.contains("p0-WithGrant=-74"));
 
         // msg1-FrequencyStart : 2 (+2) + ranac : 1 (+1) -> confirmed 中兴
         NetworkIdEngine eZteUpgrade = new NetworkIdEngine();
@@ -1842,5 +1948,147 @@ public class NetworkIdTest {
         capEngine.ingest(SignalingParser.parse("UECapabilityEnquiry",
                 "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 5\n    bandNR : 8\n"), capCtx, 2L);
         assertEquals("疑似中兴", capEngine.getResult(capCtx).nrVendor);
+    }
+
+    @Test
+    public void testNrSignalingSufficiencyCheck() {
+        // 1. Empty record
+        NetworkIdEngine empty = new NetworkIdEngine();
+        ResultSnapshot sEmpty = empty.getResult(new CellContext("46000", null, null, 504990, 600));
+        assertFalse(sEmpty.hasSufficientNrSignaling("NR-SA"));
+        assertFalse(sEmpty.hasSufficientNrSignaling("NR-NSA"));
+        assertTrue(sEmpty.hasSufficientNrSignaling("LTE"));
+
+        // 2. Only NR SIB1 (even strong Nokia p0=-110/-100) -> insufficient for NR-SA
+        NetworkIdEngine sibOnly = new NetworkIdEngine();
+        CellContext cSib = new CellContext("46000", null, null, 504990, 601);
+        sibOnly.ingest(SignalingParser.parse("SIB1",
+                "NR5G RRC OTA Packet\nservingCellConfigCommon\n  p0-nominal : -110\n  p0-NominalWithGrant : -100\n"), cSib);
+        ResultSnapshot sSib = sibOnly.getResult(cSib);
+        assertTrue(sSib.hasNrSib1);
+        assertFalse(sSib.hasSufficientNrSignaling("NR-SA"));
+        assertFalse(sSib.hasSufficientNrSignaling("NR-NSA"));
+
+        // 3. Only RRCReconfiguration (even PCI+1008, no dedicatedSIB1-Delivery) -> insufficient for NR-SA, sufficient for NR-NSA
+        NetworkIdEngine reconfigOnly = new NetworkIdEngine();
+        CellContext cReconfig = new CellContext("46001", null, null, 627264, 11);
+        reconfigOnly.ingest(SignalingParser.parse("DL_DCCH / RRCReconfiguration",
+                "dl-dcch -> c1 -> rrcReconfiguration\n  pdcch-DMRS-ScramblingID : 1019\n"), cReconfig);
+        ResultSnapshot sReconfig = reconfigOnly.getResult(cReconfig);
+        assertFalse(sReconfig.hasNrSib1);
+        assertFalse(sReconfig.hasSufficientNrSignaling("NR-SA"));
+        assertTrue(sReconfig.hasSufficientNrSignaling("NR-NSA"));
+
+        // 4. Only UECapabilityEnquiry -> insufficient for NR-SA, sufficient for NR-NSA
+        NetworkIdEngine capOnly = new NetworkIdEngine();
+        CellContext cCap = new CellContext("46000", null, null, 504990, 602);
+        capOnly.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n    bandNR : 80\n"), cCap);
+        ResultSnapshot sCap = capOnly.getResult(cCap);
+        assertFalse(sCap.hasSufficientNrSignaling("NR-SA"));
+        assertTrue(sCap.hasSufficientNrSignaling("NR-NSA"));
+
+        // 5. Only RRCSetup -> insufficient for NR-SA
+        NetworkIdEngine setupOnly = new NetworkIdEngine();
+        CellContext cSetup = new CellContext("46000", null, null, 504990, 603);
+        setupOnly.ingest(SignalingParser.parse("RRCSetup",
+                "rrcSetup\n  masterCellGroup\n    pucch-PowerControl\n      deltaF-PUCCH-f2 : 1\n      deltaF-PUCCH-f3 : 3\n"), cSetup);
+        assertFalse(setupOnly.getResult(cSetup).hasSufficientNrSignaling("NR-SA"));
+
+        // 6. SIB1 + RRCSetup / RRCResume / UECapabilityEnquiry / RRCReconfiguration -> sufficient for NR-SA
+        String sib1 = "NR5G RRC OTA Packet\nservingCellConfigCommon\n  p0-NominalWithGrant : -74\n";
+        String[][] dedicatedMsgs = {
+                {"RRCSetup", "rrcSetup\n  masterCellGroup\n    rlc-BearerToAddModList\n"},
+                {"RRCResume", "rrcResume\n  masterCellGroup\n    pucch-PowerControl\n      deltaF-PUCCH-f2 : 1\n      deltaF-PUCCH-f3 : 3\n"},
+                {"UECapabilityEnquiry", "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n    bandNR : 80\n"},
+                {"DL_DCCH / RRCReconfiguration", "dl-dcch -> c1 -> rrcReconfiguration\n  pdcch-DMRS-ScramblingID : 1618\n"}
+        };
+        for (int i = 0; i < dedicatedMsgs.length; i++) {
+            NetworkIdEngine e = new NetworkIdEngine();
+            CellContext c = new CellContext("46000", null, null, 504990, 610 + i);
+            e.ingest(SignalingParser.parse("SIB1", sib1), c);
+            e.ingest(SignalingParser.parse(dedicatedMsgs[i][0], dedicatedMsgs[i][1]), c);
+            assertTrue("Case " + dedicatedMsgs[i][0] + " should be sufficient",
+                    e.getResult(c).hasSufficientNrSignaling("NR-SA"));
+        }
+
+        // 7. RRCReconfiguration containing dedicatedSIB1-Delivery -> both SIB1 and Reconfig satisfied
+        NetworkIdEngine dedSib = new NetworkIdEngine();
+        CellContext cDed = new CellContext("46000", null, null, 504990, 620);
+        dedSib.ingest(SignalingParser.parse("DL_DCCH / RRCReconfiguration",
+                "NR5G RRC OTA Packet\ndl-dcch -> c1 -> rrcReconfiguration\n"
+                        + "  dedicatedSIB1-Delivery\n"
+                        + "    servingCellConfigCommon\n      p0-NominalWithGrant : -74\n"), cDed);
+        ResultSnapshot sDed = dedSib.getResult(cDed);
+        assertTrue(sDed.hasNrSib1);
+        assertTrue(sDed.hasSufficientNrSignaling("NR-SA"));
+    }
+
+    @Test
+    public void testTruncatedSignalingRejectionAndStrictRrcSetup() {
+        // 1. Explicit decode error, purchase banner, truncation markers, unbalanced delimiters, dangling endings
+        assertTrue(SignalingParser.isTruncatedBody("NR5G RRC OTA Packet\nASN.1 PER decode length failed.\n"));
+        assertTrue(SignalingParser.isTruncatedBody("bcch-dl-sch -> c1 -> systemInformationBlockType1\n****************\n本功能不免费或者受限\n"));
+        assertTrue(SignalingParser.isTruncatedBody("rrcSetup\n  masterCellGroup\n    [truncated]\n"));
+        assertTrue(SignalingParser.isTruncatedBody("rrcSetup\n  masterCellGroup\n  ...\n"));
+        assertTrue(SignalingParser.isTruncatedBody("rrcSetup {\n  masterCellGroup {\n    pucch-PowerControl\n}"));
+        assertTrue(SignalingParser.isTruncatedBody("rrcSetup\n  masterCellGroup\n    [0\n"));
+        assertTrue(SignalingParser.isTruncatedBody("rrcSetup\n  masterCellGroup (\n"));
+        assertTrue(SignalingParser.isTruncatedBody("dl-dcch -> c1 ->\n"));
+        assertTrue(SignalingParser.isTruncatedBody("servingCellConfigCommon\n  p0-nominal :\n"));
+        assertTrue(SignalingParser.isTruncatedBody("servingCellConfigCommon\n  p0-nominal =\n"));
+        assertTrue(SignalingParser.isTruncatedBody("dl-dcch -> c1 -> rrcReconfiguration\n  resourceList { 0, 1 }\n  mcc"));
+        assertTrue(SignalingParser.isTruncatedBody("bcch-dl-sch -> c1 -> systemInformationBlockType1\n  [0]\n"));
+
+        // Valid ASN.1 identifiers containing "truncated" must NOT be flagged
+        assertFalse(SignalingParser.isTruncatedBody(
+                "rrcResume\n  truncatedResumeID-r13 : '1010'B\n  truncated5G-S-TMSI-r16 : '0101'B\n  ShortTruncatedBSR : 0\n"));
+
+        // 2. Truncated NR packet produces no vendor/sufficiency signals and sets hasTruncatedNrSignaling
+        ParsedSignaling truncSetup = SignalingParser.parse("DL_CCCH / RRCSetup",
+                "NR5G RRC OTA Packet\n Physical Cell Id : 11\n"
+                        + "dl-ccch -> c1 -> rrcSetup\n"
+                        + "  masterCellGroup\n"
+                        + "    spCellConfig\n"
+                        + "      spCellConfigDedicated\n"
+                        + "        uplinkConfig ->\n");
+        assertTrue(truncSetup.isTruncated);
+        assertFalse(truncSetup.hasAnySignal());
+        assertFalse(truncSetup.rrcSetupMissingPucchPowerControl);
+
+        NetworkIdEngine engine = new NetworkIdEngine();
+        CellContext ctx = new CellContext("46000", null, null, 504990, 11);
+        engine.ingest(truncSetup, ctx, 10L);
+        ResultSnapshot snap = engine.getResult(ctx);
+        assertTrue(snap.hasTruncatedNrSignaling);
+        assertNull(snap.nrVendor);
+        assertFalse(snap.hasNrSib1);
+        assertFalse(snap.hasNrAttachSignal);
+        assertFalse(snap.hasSufficientNrSignaling("NR-SA"));
+
+        // 3. Partial RRCSetup (only radioBearerConfig / rlc-BearerToAddModList) must NOT trigger missing-PUCCH Ericsson +3
+        ParsedSignaling earlyRrcSetup = SignalingParser.parse("RRCSetup",
+                "rrcSetup\n"
+                        + "  radioBearerConfig\n"
+                        + "    srb-ToAddModList\n"
+                        + "      srb-Identity : 1\n"
+                        + "  masterCellGroup\n"
+                        + "    rlc-BearerToAddModList\n"
+                        + "      logicalChannelIdentity : 1\n");
+        assertFalse(earlyRrcSetup.isTruncated);
+        assertFalse(earlyRrcSetup.rrcSetupMissingPucchPowerControl);
+
+        // 4. One truncated packet must NOT poison an existing complete cell
+        NetworkIdEngine validEngine = new NetworkIdEngine();
+        CellContext validCtx = new CellContext("46000", null, null, 504990, 22);
+        validEngine.ingest(SignalingParser.parse("SIB1",
+                "NR5G RRC OTA Packet\nservingCellConfigCommon\n  p0-NominalWithGrant : -74\n"), validCtx, 20L);
+        validEngine.ingest(SignalingParser.parse("RRCSetup",
+                "rrcSetup\n  masterCellGroup\n    pucch-PowerControl\n      deltaF-PUCCH-f2 : 1\n      deltaF-PUCCH-f3 : 3\n"), validCtx, 21L);
+        validEngine.ingest(truncSetup, validCtx, 22L);
+        ResultSnapshot validSnap = validEngine.getResult(validCtx);
+        assertTrue(validSnap.hasSufficientNrSignaling("NR-SA"));
+        assertEquals("华为", validSnap.nrVendor);
+        assertTrue(validSnap.hasTruncatedNrSignaling);
     }
 }

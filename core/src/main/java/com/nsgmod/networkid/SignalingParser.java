@@ -38,6 +38,7 @@ public final class SignalingParser {
 
     public static final class ParsedSignaling {
         public MessageKind kind = MessageKind.UNKNOWN;
+        public boolean isTruncated;
 
         // Packet header metadata (NSG OTA packet headers)
         public boolean isNrPacket;
@@ -61,6 +62,7 @@ public final class SignalingParser {
         public boolean lteMbsfnPresent;
 
         // NR SIB1 / spCellConfigCommon vendor & configuration clues
+        public boolean isNrSib1;
         public Integer p0Nominal;
         public Integer p0NominalWithGrant;
         public Integer msg1FrequencyStart;
@@ -82,6 +84,7 @@ public final class SignalingParser {
 
         // NR RRC Setup / Reconfig PUCCH clues
         public boolean isNrRrcSetup;
+        public boolean isNrRrcResume;
         public boolean isNrRrcReconfig;
         public Integer[] nrPucchDeltaF; // length 5: f0..f4 (nullable elements)
         public boolean hasAnyNrPucchDeltaF;
@@ -125,6 +128,7 @@ public final class SignalingParser {
                     || targetNrPci != null
                     || lteVendor != null
                     || lteMbsfnPresent
+                    || isNrSib1
                     || p0Nominal != null
                     || p0NominalWithGrant != null
                     || msg1FrequencyStart != null
@@ -138,6 +142,7 @@ public final class SignalingParser {
                     || hasOmitEnDc
                     || hasRrcSegAllowed
                     || isNrRrcSetup
+                    || isNrRrcResume
                     || isNrRrcReconfig
                     || hasAnyNrPucchDeltaF
                     || rrcSetupMissingPucchPowerControl
@@ -320,6 +325,26 @@ public final class SignalingParser {
         boolean isNrRrcResume = isNrRrcResumeMessage(safeTitle, body);
         boolean isNrReconfig = isNrRrcReconfigMessage(safeTitle, body, isRrcReconfigEnvelope, isNrSib1);
 
+        if (isTruncatedBody(body)) {
+            out.isTruncated = true;
+            String lowerTitle = safeTitle.toLowerCase(Locale.ROOT);
+            out.isNrPacket = body.contains("NR5G")
+                    || isNrSib1 || isUeCap || isNrRrcSetup || isNrRrcResume || isNrReconfig
+                    || lowerTitle.contains("nr5g")
+                    || lowerTitle.contains("nr-rrc")
+                    || lowerTitle.contains("nr rrc");
+            out.isLtePacket = body.contains("LTE RRC")
+                    || body.contains("LTE-RRC")
+                    || body.contains("LTE_")
+                    || body.contains("rrcConnectionSetup")
+                    || body.contains("rrcConnectionReconfiguration")
+                    || body.contains("RRCConnectionReconfiguration")
+                    || isLteSib1
+                    || hasLteDeltaF
+                    || lowerTitle.contains("lte");
+            return out;
+        }
+
         if (isLteSib1) {
             out.kind = MessageKind.LTE_SIB1;
             out.sib1Plmns.addAll(extractSib1Plmns(body));
@@ -333,6 +358,9 @@ public final class SignalingParser {
 
         if (isNrSib1) {
             if (out.kind == MessageKind.UNKNOWN) out.kind = MessageKind.NR_SIB1;
+            if (!isNrRrcSetup && !isNrRrcResume && !isUeCap) {
+                out.isNrSib1 = true;
+            }
             out.sib1Plmns.addAll(extractSib1Plmns(body));
             extractSib1CellId(body, out);
             parseNrSib1(body, out);
@@ -350,6 +378,7 @@ public final class SignalingParser {
             parseNrRrcSetup(body, out, true);
         } else if (isNrRrcResume) {
             if (out.kind == MessageKind.UNKNOWN) out.kind = MessageKind.NR_RRC_SETUP;
+            out.isNrRrcResume = true;
             parseNrRrcSetup(body, out, false);
         }
 
@@ -981,10 +1010,11 @@ public final class SignalingParser {
         parseNrDedicatedEricssonClues(scope, out);
 
         if (!any && allowMissingPucchHint) {
-            boolean hasCompleteNrSetupStructure = scope.contains("masterCellGroup")
-                    || scope.contains("spCellConfig")
-                    || scope.contains("rlc-BearerToAddModList")
-                    || scope.contains("radioBearerConfig");
+            boolean hasCompleteNrSetupStructure = (scope.contains("spCellConfigDedicated")
+                    || scope.contains("masterCellGroup"))
+                    && (scope.contains("uplinkConfig")
+                    || scope.contains("initialUplinkBWP")
+                    || scope.contains("pucch-Config"));
             if (hasCompleteNrSetupStructure && !scope.contains("pucch-PowerControl")) {
                 out.rrcSetupMissingPucchPowerControl = true;
             }
@@ -1034,6 +1064,7 @@ public final class SignalingParser {
         // 2. Dedicated SIB1 delivery inside RRCReconfiguration (3GPP TS 38.331)
         String dedicatedSib1 = extractNamedBlock(spCellScope, "dedicatedSIB1-Delivery");
         if (dedicatedSib1 != null) {
+            out.isNrSib1 = true;
             out.sib1Plmns.addAll(extractSib1Plmns(dedicatedSib1));
             extractSib1CellId(dedicatedSib1, out);
             if (out.tddSlotPattern == null) {
@@ -1793,6 +1824,77 @@ public final class SignalingParser {
             else break;
         }
         return i;
+    }
+
+    private static final Pattern P_ASTERISK_BAR = Pattern.compile("(?m)^\\s*\\*{10,}\\s*$");
+    private static final Pattern P_DECODE_FAIL = Pattern.compile(
+            "(?i)(?:ASN\\.1 PER decode|Broken input stream|Incomplete frame received|Malformed message|SIB ASN\\.1 decode error|\\bDECODE_FAIL(?:URE)?\\b|\\bdecode\\s+(?:error|failed|failure)\\b)");
+    private static final Pattern P_DEPTH_ERROR = Pattern.compile("(?im)^\\s*Error\\s+-?\\d+\\s+at\\s+\\d+\\s+depth\\s*:");
+    private static final Pattern P_EXPLICIT_TRUNC = Pattern.compile(
+            "(?im)(?:[\\[(]\\s*truncated\\s*[\\])]|^\\s*truncated\\s*$|^\\s*(?:\\.{3,}|…+)\\s*$)");
+    private static final Pattern P_DANGLING_INDEX = Pattern.compile("^\\[\\d+\\]$");
+
+    static boolean isTruncatedBody(String body) {
+        if (body == null || body.isEmpty()) return false;
+        if (body.contains("本功能不免费")
+                || containsIgnoreCase(body, "not free or limited")
+                || containsIgnoreCase(body, "please purchase")
+                || containsIgnoreCase(body, "message_purchase_required")
+                || P_ASTERISK_BAR.matcher(body).find()) {
+            return true;
+        }
+        if (P_DECODE_FAIL.matcher(body).find()
+                || P_DEPTH_ERROR.matcher(body).find()
+                || P_EXPLICIT_TRUNC.matcher(body).find()) {
+            return true;
+        }
+        int curly = 0;
+        int square = 0;
+        int paren = 0;
+        for (int i = 0; i < body.length(); i++) {
+            char c = body.charAt(i);
+            if (c == '{') curly++;
+            else if (c == '}' && --curly < 0) return true;
+            else if (c == '[') square++;
+            else if (c == ']' && --square < 0) return true;
+            else if (c == '(') paren++;
+            else if (c == ')' && --paren < 0) return true;
+        }
+        if (curly != 0 || square != 0 || paren != 0) return true;
+
+        int end = body.length();
+        while (end > 0 && Character.isWhitespace(body.charAt(end - 1))) {
+            end--;
+        }
+        if (end == 0) return false;
+        int lineStart = body.lastIndexOf('\n', end - 1) + 1;
+        String lastLine = body.substring(lineStart, end).trim();
+        if (lastLine.endsWith("->")
+                || lastLine.endsWith(":")
+                || lastLine.endsWith("=")
+                || lastLine.endsWith(",")
+                || lastLine.endsWith("…")) {
+            return true;
+        }
+        if (lastLine.equalsIgnoreCase("mcc") || lastLine.equalsIgnoreCase("mnc")) {
+            return true;
+        }
+        return P_DANGLING_INDEX.matcher(lastLine).matches();
+    }
+
+    static ParsedSignaling truncatedOf(ParsedSignaling src) {
+        ParsedSignaling out = new ParsedSignaling();
+        out.isTruncated = true;
+        if (src != null) {
+            out.isNrPacket = src.isNrPacket;
+            out.isLtePacket = src.isLtePacket;
+            out.packetPci = src.packetPci;
+            out.packetFrequency = src.packetFrequency;
+            out.packetPlmn = src.packetPlmn;
+            out.packetCellId = src.packetCellId;
+            out.packetCellIdNumeric = src.packetCellIdNumeric;
+        }
+        return out;
     }
 
     private static int countChar(String s, char ch) {

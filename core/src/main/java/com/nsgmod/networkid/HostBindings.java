@@ -164,9 +164,10 @@ final class HostBindings {
         return printDetail.getDeclaringClass();
     }
 
-    String printDetail(Object data, long key, int format) throws ReflectiveOperationException {
+    /** Calls NSG's printDetail; maxLines <= 0 requests full output, > 0 caps output lines. */
+    String printDetail(Object data, long key, int maxLines) throws ReflectiveOperationException {
         synchronized (printDetailLock()) {
-            return (String) printDetail.invoke(data, key, format);
+            return (String) printDetail.invoke(data, key, maxLines);
         }
     }
 }

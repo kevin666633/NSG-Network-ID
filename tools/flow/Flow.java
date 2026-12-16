@@ -247,7 +247,7 @@ public final class Flow {
         int before = data.messageReads.get();
         ui(() -> { tick(99,0); check(bar().getVisibility()==View.GONE,"rewind retained stale bar");return null; });
         waitFor("rewound scan",() -> data.messageReads.get() > before);
-        check(DataSource.LTE.equals(call(print,data,100L,1)),"detail modified");
+        check(DataSource.LTE.equals(call(print,data,100L,-1)),"detail modified");
         Thread.sleep(450);
         check(ui(() -> bar().getVisibility()==View.GONE), "future detail leaked into replay");
         System.out.println("PASS rewind 120 -> 99, hidden, future key 100 rejected");
@@ -262,7 +262,7 @@ public final class Flow {
         tick(120,0);
         waitFor("unavailable auto detail",() -> data.autoReads.get()>reads);
         check(ui(() -> bar().getVisibility()==View.GONE),"missing detail must stay hidden");
-        check(DataSource.LTE.equals(call(print,data,100L,1)),"manual detail changed");
+        check(DataSource.LTE.equals(call(print,data,100L,-1)),"manual detail changed");
         waitFor("manual recovery",this::visible);
         System.out.println("PASS manual printDetail callback, unmodified body, result shown above pager");
 
@@ -275,7 +275,7 @@ public final class Flow {
         data.allowAuto = true;
         data.printDelayMs = 25;
         ui(() -> { tick(100, 0); return null; });
-        check(DataSource.LTE.equals(call(print, data, 100L, 1)), "concurrent host detail modified");
+        check(DataSource.LTE.equals(call(print, data, 100L, -1)), "concurrent host detail modified");
         waitFor("concurrent recovery", this::visible);
         check(!data.concurrentPrint, "concurrent DataSource.printDetail detected");
         data.printDelayMs = 0;

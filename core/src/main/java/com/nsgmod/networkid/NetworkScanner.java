@@ -60,6 +60,7 @@ final class NetworkScanner {
         ResultSnapshot snap = result();
         if (snap.shared == null) return true;
         if (NetworkIdEngine.isLteMode(rat)) return snap.lteVendor == null;
+        if (!snap.hasSufficientNrSignaling(rat)) return true;
         return snap.nrVendor == null || snap.nrVendor.startsWith("疑似")
                 || (snap.tddSlot == null && !snap.explicitFdd);
     }
@@ -203,8 +204,57 @@ final class NetworkScanner {
         return true;
     }
 
+    static final int NSG_PREVIEW_LINE_CAP = 20;
+
+    static boolean isNsgLineCapped(String detail) {
+        if (detail == null || !detail.endsWith("\n")) return false;
+        int lines = 0;
+        for (int i = 0; i < detail.length(); i++) {
+            if (detail.charAt(i) == '\n' && ++lines > NSG_PREVIEW_LINE_CAP) {
+                return false;
+            }
+        }
+        return lines == NSG_PREVIEW_LINE_CAP;
+    }
+
+    static boolean isNsgOtaStructurallyTruncated(String body, ParsedSignaling parsed) {
+        if (body == null || parsed == null) return false;
+        boolean hasFullOtaHeader = body.contains("Pdu Number")
+                && (body.contains("Physical Cell Id")
+                || body.contains("NR5G RRC OTA Packet")
+                || body.contains("LTE RRC OTA Packet"));
+        if (parsed.isNrSib1 && !parsed.isNrRrcReconfig) {
+            if ((hasFullOtaHeader || (body.contains("bcch-dl-sch") && body.contains("cellAccessRelatedInfo")))
+                    && !body.contains("servingCellConfigCommon")) {
+                return true;
+            }
+        }
+        if (parsed.isNrRrcSetup) {
+            if ((hasFullOtaHeader || (body.contains("dl-ccch") && body.contains("rrcSetup")))
+                    && !body.contains("masterCellGroup")) {
+                return true;
+            }
+        }
+        if (parsed.isNrUeCapEnquiry) {
+            if ((hasFullOtaHeader || (body.contains("dl-dcch") && body.contains("ueCapabilityEnquiry")))
+                    && !body.contains("ue-CapabilityRAT-RequestList")
+                    && !body.contains("frequencyBandListFilter")
+                    && !body.contains("bandNR")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean ingest(CellReader reader, long key, String title, String body) {
         ParsedSignaling parsed = SignalingParser.parse(title, body);
+        if (!parsed.isTruncated && (isNsgLineCapped(body) || isNsgOtaStructurallyTruncated(body, parsed))) {
+            parsed = SignalingParser.truncatedOf(parsed);
+        }
+        if (parsed.isTruncated) {
+            engine.ingest(parsed, reader.forPacket(key, parsed, cell), key);
+            return true;
+        }
         if (!parsed.hasAnySignal()) return false;
         engine.ingest(parsed, reader.forPacket(key, parsed, cell), key);
         return true;

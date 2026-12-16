@@ -132,8 +132,11 @@ public final class NetworkIdEngine {
         public String tddSlotDetail;
         public boolean explicitFdd;
         public String shared;       // 是/否/null
+        public boolean hasNrSib1;
         public boolean hasNrAttachSignal;
+        public boolean hasNrRrcResume;
         public boolean hasNrRrcReconfig;
+        public boolean hasTruncatedNrSignaling;
         public int nrReconfigCount;
         public List<String> broadcastPlmns = new ArrayList<>();
         public List<String> lteEvidence = new ArrayList<>();
@@ -157,6 +160,15 @@ public final class NetworkIdEngine {
         public boolean isEmpty(String rat) {
             String summary = formatCompactSummary(rat);
             return summary == null || summary.isEmpty();
+        }
+
+        public boolean hasSufficientNrSignaling(String rat) {
+            if (isLteMode(rat)) return true;
+            boolean hasDedicated = hasNrAttachSignal || hasNrRrcResume || hasNrRrcReconfig;
+            if (isNrNsaMode(rat)) {
+                return hasDedicated;
+            }
+            return hasNrSib1 && hasDedicated;
         }
 
         public String formatCompactSummary(String rat) {
@@ -337,9 +349,12 @@ public final class NetworkIdEngine {
         boolean hasCsiAperiodicNoTimeRestr;
         boolean hasCsiNonAperiodic;
         boolean hasEricssonAperiodicCsi;
+        boolean hasNrSib1;
         boolean hasNrRrcSetup;
+        boolean hasNrRrcResume;
         boolean hasNrUeCapEnquiry;
         boolean hasNrRrcReconfig;
+        boolean hasTruncatedNrSignaling;
         final Set<Long> mergedNrReconfigKeys = new HashSet<>();
         int mergedNrReconfigUnkeyedCount;
 
@@ -405,9 +420,12 @@ public final class NetworkIdEngine {
             hasCsiAperiodicNoTimeRestr = false;
             hasCsiNonAperiodic = false;
             hasEricssonAperiodicCsi = false;
+            hasNrSib1 = false;
             hasNrRrcSetup = false;
+            hasNrRrcResume = false;
             hasNrUeCapEnquiry = false;
             hasNrRrcReconfig = false;
+            hasTruncatedNrSignaling = false;
             mergedNrReconfigKeys.clear();
             mergedNrReconfigUnkeyedCount = 0;
 
@@ -541,7 +559,9 @@ public final class NetworkIdEngine {
             }
             if (p.hasPuschAlpha1) this.hasPuschAlpha1 = true;
             if (p.hasPuschPartialAlpha) this.hasPuschPartialAlpha = true;
+            if (p.isNrSib1) this.hasNrSib1 = true;
             if (p.isNrRrcSetup) this.hasNrRrcSetup = true;
+            if (p.isNrRrcResume) this.hasNrRrcResume = true;
             if (p.isNrUeCapEnquiry) this.hasNrUeCapEnquiry = true;
             if (p.isNrRrcReconfig) {
                 this.hasNrRrcReconfig = true;
@@ -642,7 +662,12 @@ public final class NetworkIdEngine {
     }
 
     public synchronized void ingest(ParsedSignaling parsed, CellContext ctx, long msgKey) {
-        if (parsed == null || !parsed.hasAnySignal()) return;
+        if (parsed == null) return;
+        if (parsed.isTruncated) {
+            recordTruncatedNr(parsed, ctx);
+            return;
+        }
+        if (!parsed.hasAnySignal()) return;
 
         String normPlmn = ctx != null ? normalizePlmn(ctx.plmn) : "";
         boolean hasPlmns = !parsed.sib1Plmns.isEmpty();
@@ -653,6 +678,7 @@ public final class NetworkIdEngine {
                 || parsed.lteMbsfnPresent;
         boolean hasNrData = (hasPlmns && parsed.isNrPacket)
                 || parsed.kind == MessageKind.NR_SIB1
+                || parsed.isNrSib1
                 || parsed.kind == MessageKind.NR_UE_CAP_ENQUIRY
                 || parsed.kind == MessageKind.NR_RRC_SETUP
                 || parsed.kind == MessageKind.NR_RRC_RECONFIG
@@ -669,6 +695,7 @@ public final class NetworkIdEngine {
                 || parsed.hasOmitEnDc
                 || parsed.hasRrcSegAllowed
                 || parsed.isNrRrcSetup
+                || parsed.isNrRrcResume
                 || parsed.isNrRrcReconfig
                 || parsed.hasAnyNrPucchDeltaF
                 || parsed.rrcSetupMissingPucchPowerControl
@@ -729,6 +756,21 @@ public final class NetworkIdEngine {
         }
     }
 
+    private void recordTruncatedNr(ParsedSignaling parsed, CellContext ctx) {
+        if (parsed.isLtePacket && !parsed.isNrPacket) return;
+        if (isLteMode(currentRatHint) || ctx == null) return;
+        boolean isNrRat = isNrSaMode(currentRatHint) || isNrNsaMode(currentRatHint);
+        if (!parsed.isNrPacket && !isNrRat) return;
+        if (ctx.nrArfcn == null && ctx.nrPci == null && !isNrRat) return;
+        String nrKey = buildNrKey(normalizePlmn(ctx.plmn), ctx.nrArfcn, ctx.nrPci);
+        CellRecord rec = nrCells.get(nrKey);
+        if (rec == null) {
+            rec = new CellRecord();
+            nrCells.put(nrKey, rec);
+        }
+        rec.hasTruncatedNrSignaling = true;
+    }
+
     private String currentRatHint = "";
     public synchronized void setRatHint(String rat) { currentRatHint = rat == null ? "" : rat; }
 
@@ -766,8 +808,11 @@ public final class NetworkIdEngine {
         if (nrRec != null) {
             snap.tddSlotDetail = nrRec.tddSlotDetail;
             snap.explicitFdd = nrRec.explicitFdd;
+            snap.hasNrSib1 = nrRec.hasNrSib1;
             snap.hasNrAttachSignal = nrRec.hasNrRrcSetup || nrRec.hasNrUeCapEnquiry;
+            snap.hasNrRrcResume = nrRec.hasNrRrcResume;
             snap.hasNrRrcReconfig = nrRec.hasNrRrcReconfig;
+            snap.hasTruncatedNrSignaling = nrRec.hasTruncatedNrSignaling;
             snap.nrReconfigCount = nrRec.mergedNrReconfigKeys.size() + nrRec.mergedNrReconfigUnkeyedCount;
         }
 
@@ -889,10 +934,9 @@ public final class NetworkIdEngine {
         int nokia = 0;
 
         // 1. Huawei scoring
-        if (r.hasMaxCarriersRequested && r.hasSulBandRequest) {
+        boolean hwSul = hasHuaweiSulBandRequest(r);
+        if (r.hasMaxCarriersRequested && hwSul) {
             huawei += 5;
-        } else if (r.hasSulBandRequest) {
-            huawei += 3;
         }
         if (r.hasSib1Sul) {
             huawei += 3;
@@ -938,6 +982,9 @@ public final class NetworkIdEngine {
         }
         if (isZteBandHintEffective(r)) {
             zte += 1;
+        }
+        if (isZteN95N98OnlySul(r)) {
+            zte += 3;
         }
 
         // 4. Ericsson scoring
@@ -1039,12 +1086,16 @@ public final class NetworkIdEngine {
         boolean zte = vendor.contains("中兴");
         boolean ericsson = vendor.contains("爱立信");
         boolean nokia = vendor.contains("诺基亚");
+        boolean hwSul = hasHuaweiSulBandRequest(r);
         if (hw) {
-            if (r.hasMaxCarriersRequested && r.hasSulBandRequest) out.add("能力查询含最大载波数 + SUL频段(n80/n81/n83等)");
-            else if (r.hasSulBandRequest) out.add("能力查询含SUL频段");
+            if (r.hasMaxCarriersRequested && hwSul) out.add("能力查询含最大载波数 + SUL频段(n80/n81/n83等)");
             if (r.hasSib1Sul) out.add("SIB1配置了SUL");
             if (hasNrPucch(r.nrPucchDeltaF, 2, 1) && hasNrPucch(r.nrPucchDeltaF, 3, 3)) out.add("RRC Setup PUCCH偏移 f2=1, f3=3");
-            if (isHuaweiP0(r)) out.add("p0-nominal=-100" + (r.p0NominalWithGrant != null ? ", p0-WithGrant=" + r.p0NominalWithGrant : ""));
+            if (isHuaweiP0(r)) {
+                out.add(r.p0Nominal != null
+                        ? "p0-nominal=-100, p0-WithGrant=-74"
+                        : "p0-WithGrant=-74");
+            }
             if (inSet(r.msg1FrequencyStart, 8, 11, 13)) out.add("msg1-FrequencyStart=" + r.msg1FrequencyStart);
         }
         if (dt) {
@@ -1060,6 +1111,7 @@ public final class NetworkIdEngine {
             if (inSet(r.msg1FrequencyStart, 1, 2, 4)) out.add("msg1-FrequencyStart=" + r.msg1FrequencyStart);
             if (r.hasRanac) out.add("SIB1含ranac");
             if (isZteBandHintEffective(r)) out.add(formatZteBandEvidence(r.requestedNrBands));
+            if (isZteN95N98OnlySul(r)) out.add("能力查询SUL仅含n95+n98");
         }
         if (ericsson) {
             if (hasEricssonPdcchScrambling(r, queryNrPci)) {
@@ -1128,8 +1180,32 @@ public final class NetworkIdEngine {
     }
 
     private static boolean isHuaweiP0(CellRecord r) {
-        return (eq(r.p0Nominal, -100) && eq(r.p0NominalWithGrant, -74))
-                || (eq(r.p0Nominal, -100) && r.p0NominalWithGrant == null);
+        return eq(r.p0NominalWithGrant, -74)
+                && (r.p0Nominal == null || eq(r.p0Nominal, -100));
+    }
+
+    private static boolean hasHuaweiSulBandRequest(CellRecord r) {
+        if (!r.requestedNrBands.isEmpty()) {
+            for (Integer band : r.requestedNrBands) {
+                if (band != null && SignalingParser.isSulBand(band) && band != 95 && band != 98) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return r.hasSulBandRequest;
+    }
+
+    private static boolean isZteN95N98OnlySul(CellRecord r) {
+        if (!r.requestedNrBands.contains(95) || !r.requestedNrBands.contains(98)) {
+            return false;
+        }
+        for (Integer band : r.requestedNrBands) {
+            if (band != null && SignalingParser.isSulBand(band) && band != 95 && band != 98) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isNokiaBandHintEffective(CellRecord r) {
@@ -1143,7 +1219,7 @@ public final class NetworkIdEngine {
 
     private static boolean isZteBandHintEffective(CellRecord r) {
         return r.hasZteBandHint
-                && !r.hasSulBandRequest
+                && !hasHuaweiSulBandRequest(r)
                 && !r.hasEricssonMfbi
                 && !r.hasOmitEnDc
                 && !r.hasMaxCarriersRequested

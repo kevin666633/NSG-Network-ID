@@ -32,12 +32,27 @@ final class FlightGate {
             this.nextTickDelayMs = nextTickDelayMs;
         }
 
-        boolean hideNrVendor() {
-            return state != State.BYPASS && state != State.COLLECTING
-                    && state != State.READY && state != State.SWITCHED;
+        boolean hideNrVendor(boolean hasSufficientNr) {
+            switch (state) {
+                case BYPASS:
+                case SWITCHED:
+                    return false;
+                case COLLECTING:
+                case READY:
+                    return !hasSufficientNr;
+                case AIRPLANE_ON:
+                case WAIT_AIRPLANE:
+                case WAIT_CAMP:
+                default:
+                    return true;
+            }
         }
 
-        String placeholder() {
+        String placeholder(boolean hasSufficientNr) {
+            return placeholder(hasSufficientNr, false);
+        }
+
+        String placeholder(boolean hasSufficientNr, boolean hasTruncatedNr) {
             switch (state) {
                 case AIRPLANE_ON:
                     return "飞行中,请关闭";
@@ -48,10 +63,12 @@ final class FlightGate {
                 case COLLECTING:
                     return "采集中";
                 case READY:
-                    return "未识别";
+                    if (hasSufficientNr) return "未识别";
+                    return hasTruncatedNr ? "信令截断" : "信令不全";
                 case SWITCHED:
-                    return "请开关飞行模式";
+                    return hasTruncatedNr ? "信令截断" : "请开关飞行模式";
                 case BYPASS:
+                    return (!hasSufficientNr && hasTruncatedNr) ? "信令截断" : null;
                 default:
                     return null;
             }
@@ -61,7 +78,11 @@ final class FlightGate {
             return state == State.COLLECTING ? "(" + remainingSeconds + "s后确认)" : null;
         }
 
-        String detailNote(boolean hasNrVendor) {
+        String detailNote(boolean hasNrVendor, boolean hasSufficientNr) {
+            return detailNote(hasNrVendor, hasSufficientNr, false);
+        }
+
+        String detailNote(boolean hasNrVendor, boolean hasSufficientNr, boolean hasTruncatedNr) {
             switch (state) {
                 case AIRPLANE_ON:
                     return "请关闭飞行模式，重新入网后等待10秒确认。";
@@ -70,16 +91,30 @@ final class FlightGate {
                 case WAIT_CAMP:
                     return "正在等待手机重新驻留5G小区...";
                 case COLLECTING:
-                    return hasNrVendor
+                    return (hasNrVendor && hasSufficientNr)
                             ? "已按现有证据初步判断，" + remainingSeconds + " 秒后确认。"
                             : "正在采集飞行后信令，" + remainingSeconds + " 秒后确认。";
                 case READY:
+                    if (!hasSufficientNr) {
+                        return hasTruncatedNr
+                                ? "检测到部分5G信令被截断或不完整，暂不输出设备商结果，请检查NSG能否查看完整信令详情，或重新开关飞行模式后重试。"
+                                : "当前5G信令不全，暂不输出设备商结果，请重新开关飞行模式后重试。";
+                    }
                     return hasNrVendor ? null : "已等待10秒仍未匹配到设备商特征，可再次开关飞行模式重试。";
                 case SWITCHED:
+                    if (!hasNrVendor && hasTruncatedNr) {
+                        return "提示：已切换基站且检测到部分信令被截断，暂未匹配到特征，请检查NSG信令详情是否完整并重新开关飞行模式。";
+                    }
                     return hasNrVendor
                             ? "提示：已切换基站，结果不一定准确，请重新开关飞行模式。"
                             : "提示：已切换基站且暂未匹配到特征，请重新开关飞行模式。";
                 case BYPASS:
+                    if (!hasSufficientNr && hasTruncatedNr) {
+                        return hasNrVendor
+                                ? "检测到部分5G信令被截断或不完整，当前结果可能不准确，请检查NSG能否查看完整信令详情。"
+                                : "检测到部分5G信令被截断或不完整，暂不输出设备商结果，请检查NSG能否查看完整信令详情。";
+                    }
+                    return null;
                 default:
                     return null;
             }
