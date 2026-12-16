@@ -1,6 +1,11 @@
 package com.nsgmod.networkid;
 
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.ContentObserver;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -9,10 +14,12 @@ import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.view.View;
+import android.widget.Toast;
 
 import com.nsgmod.networkid.NetworkIdEngine.ResultSnapshot;
 
 import java.lang.ref.WeakReference;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import io.github.libxposed.api.XposedInterface;
@@ -20,6 +27,9 @@ import io.github.libxposed.api.XposedInterface;
 /** Reads NSG data independently of the visibility of the header bar. */
 public final class NetworkIdHook {
     private static final String TAG = "NSGNetworkId";
+    private static final String KEY_UPDATE_LAST_CHECK = "update_last_check_ms";
+    private static final String KEY_UPDATE_LATEST = "update_latest_version";
+    private static final String KEY_UPDATE_NOTIFIED = "update_notified_version";
 
     public interface Enabled {
         boolean get();
@@ -28,11 +38,12 @@ public final class NetworkIdHook {
     private final XposedInterface xposed;
     private final ClassLoader loader;
     private final Enabled enabled;
+    private final String moduleVersion;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final HandlerThread thread = new HandlerThread("nsg-netid-worker");
     private Handler worker;
     private HostBindings host;
-    private final NetworkIdPanel panel = new NetworkIdPanel(this::clearCache);
+    private final NetworkIdPanel panel;
     private final FlightGate flightGate = new FlightGate();
     private volatile Session session;
     private volatile Context appContext;
@@ -40,6 +51,7 @@ public final class NetworkIdHook {
     private long flightMinKey;
     private volatile boolean readFailureLogged;
     private final AtomicInteger hostPrintPending = new AtomicInteger();
+    private final AtomicBoolean autoUpdateScheduled = new AtomicBoolean();
 
     /** Replace the entire session on SIM changes, replay rewinds or cache clearing. */
     private final class Session {
@@ -69,9 +81,16 @@ public final class NetworkIdHook {
     }
 
     public NetworkIdHook(XposedInterface xposed, ClassLoader loader, Enabled enabled) {
+        this(xposed, loader, enabled, null);
+    }
+
+    public NetworkIdHook(XposedInterface xposed, ClassLoader loader, Enabled enabled, String moduleVersion) {
         this.xposed = xposed;
         this.loader = loader;
         this.enabled = enabled;
+        String trimmed = moduleVersion == null ? null : moduleVersion.trim();
+        this.moduleVersion = (trimmed == null || trimmed.isEmpty()) ? null : trimmed;
+        this.panel = new NetworkIdPanel(this::clearCache, this.moduleVersion, this::openUpdater);
     }
 
     public boolean install() {
@@ -174,6 +193,7 @@ public final class NetworkIdHook {
         if (app == null) app = context;
         appContext = app;
         airplaneObserverRegistered = true;
+        scheduleAutoUpdateCheck(app);
         try {
             app.getContentResolver().registerContentObserver(
                     Settings.Global.getUriFor(Settings.Global.AIRPLANE_MODE_ON),
@@ -362,6 +382,75 @@ public final class NetworkIdHook {
             Session fresh = new Session(data, s.module, s.cursor, s.mode, s.replayed || s.detectedReplay);
             session = fresh;
             worker.post(fresh.refresh);
+        }
+    }
+
+    private void scheduleAutoUpdateCheck(Context app) {
+        if (moduleVersion == null || moduleVersion.isEmpty()) return;
+        SharedPreferences prefs;
+        try {
+            prefs = app.getSharedPreferences(NetworkIdPanel.PREFS, Context.MODE_PRIVATE);
+        } catch (Throwable ignored) {
+            return;
+        }
+        String cached = prefs.getString(KEY_UPDATE_LATEST, null);
+        if (UpdateChecker.isNewer(cached, moduleVersion)) {
+            panel.setAvailableUpdate(cached);
+        } else if (cached != null) {
+            prefs.edit().remove(KEY_UPDATE_LATEST).apply();
+        }
+        long lastCheck = prefs.getLong(KEY_UPDATE_LAST_CHECK, 0L);
+        if (!UpdateChecker.shouldAutoCheck(lastCheck, System.currentTimeMillis())
+                || !autoUpdateScheduled.compareAndSet(false, true)) {
+            return;
+        }
+        main.postDelayed(() -> {
+            Thread t = new Thread(() -> {
+                try {
+                    prefs.edit().putLong(KEY_UPDATE_LAST_CHECK, System.currentTimeMillis()).apply();
+                    UpdateChecker.ReleaseInfo info = UpdateChecker.fetchLatest(moduleVersion);
+                    if (info != null && UpdateChecker.isNewer(info.version, moduleVersion)) {
+                        boolean toast = !info.version.equals(prefs.getString(KEY_UPDATE_NOTIFIED, null));
+                        SharedPreferences.Editor ed = prefs.edit().putString(KEY_UPDATE_LATEST, info.version);
+                        if (toast) ed.putString(KEY_UPDATE_NOTIFIED, info.version);
+                        ed.apply();
+                        main.post(() -> {
+                            panel.setAvailableUpdate(info.version);
+                            if (toast && enabled.get()) {
+                                Toast.makeText(app,
+                                        "NSG 网络识别发现新版本 v" + info.version + "，请在「网络识别」中更新",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        });
+                    } else if (info != null) {
+                        prefs.edit().remove(KEY_UPDATE_LATEST).apply();
+                        main.post(() -> panel.setAvailableUpdate(null));
+                    }
+                } catch (Throwable ignored) {
+                }
+            }, "nsg-netid-update");
+            t.setDaemon(true);
+            t.setPriority(Thread.MIN_PRIORITY);
+            t.start();
+        }, 3_000L);
+    }
+
+    private void openUpdater(Context context) {
+        if (context == null) return;
+        try {
+            context.getSharedPreferences(NetworkIdPanel.PREFS, Context.MODE_PRIVATE)
+                    .edit().putLong(KEY_UPDATE_LAST_CHECK, System.currentTimeMillis()).apply();
+        } catch (Throwable ignored) {
+        }
+        Intent intent = new Intent();
+        intent.setComponent(new ComponentName(UpdateChecker.MODULE_PACKAGE, UpdateChecker.UPDATE_ACTIVITY));
+        if (!(context instanceof Activity)) {
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        }
+        try {
+            context.startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(context, "无法打开更新页面，请确认「NSG 网络识别」模块已安装", Toast.LENGTH_LONG).show();
         }
     }
 

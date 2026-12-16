@@ -16,7 +16,7 @@ public final class MainHook extends XposedModule {
     public void onPackageReady(PackageReadyParam param) {
         if (!"com.qtrun.QuickTest".equals(param.getPackageName())) return;
         ClassLoader loader = param.getClassLoader();
-        NetworkIdHook network = new NetworkIdHook(this, loader, () -> true);
+        NetworkIdHook network = new NetworkIdHook(this, loader, () -> true, BuildConfig.VERSION_NAME);
         if (!network.install()) return;
         installMenu(loader, "com.qtrun.nsg.NormalActivity", network);
         installMenu(loader, "com.qtrun.nsg.AdvancedActivity", network);

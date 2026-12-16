@@ -5,8 +5,10 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
+import android.graphics.Typeface;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.LinearLayout;
@@ -22,7 +24,7 @@ import java.util.List;
 
 /** Main-thread UI state shared by the overflow menu and the header in the current NSG process. */
 final class NetworkIdPanel {
-    private static final String PREFS = "com.nsgmod.networkid";
+    static final String PREFS = "com.nsgmod.networkid";
     private static final String SHOW_BAR = "show_header";
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
@@ -32,9 +34,12 @@ final class NetworkIdPanel {
     }
 
     private final Runnable clearCache;
+    private final String moduleVersion;
+    private final OpenDetails openUpdater;
     private WeakReference<View> rootRef = new WeakReference<>(null);
     private WeakReference<TextView> barRef = new WeakReference<>(null);
     private WeakReference<TextView> detailsRef = new WeakReference<>(null);
+    private WeakReference<TextView> updateRowRef = new WeakReference<>(null);
     private WeakReference<AlertDialog> dialogRef = new WeakReference<>(null);
     private SharedPreferences preferences;
     private ResultSnapshot result;
@@ -44,9 +49,27 @@ final class NetworkIdPanel {
     private String nrVendorDetailNote;
     private String nrVendorSuffix;
     private String summary;
+    private String availableUpdateVersion;
+    private int dialogPrimaryColor;
 
     NetworkIdPanel(Runnable clearCache) {
+        this(clearCache, null, null);
+    }
+
+    NetworkIdPanel(Runnable clearCache, String moduleVersion, OpenDetails openUpdater) {
         this.clearCache = clearCache;
+        String trimmed = moduleVersion == null ? null : moduleVersion.trim();
+        this.moduleVersion = (trimmed == null || trimmed.isEmpty()) ? null : trimmed;
+        this.openUpdater = openUpdater;
+    }
+
+    void setAvailableUpdate(String version) {
+        if (moduleVersion != null && UpdateChecker.isNewer(version, moduleVersion)) {
+            this.availableUpdateVersion = UpdateChecker.normalizeVersion(version);
+        } else {
+            this.availableUpdateVersion = null;
+        }
+        renderUpdateRow();
     }
 
     private SharedPreferences prefs(Context context) {
@@ -106,6 +129,20 @@ final class NetworkIdPanel {
         if (!TextUtils.equals(text.getText(), body)) text.setText(body);
     }
 
+    private void renderUpdateRow() {
+        TextView row = updateRowRef.get();
+        if (row == null || moduleVersion == null) return;
+        if (availableUpdateVersion != null) {
+            row.setText("发现新版本 v" + availableUpdateVersion + "（当前 v" + moduleVersion + "）· 点击更新");
+            row.setTextColor(0xFF58D1EB);
+            row.setTypeface(Typeface.DEFAULT_BOLD);
+        } else {
+            row.setText("当前版本 v" + moduleVersion + " · 检查更新");
+            row.setTextColor((dialogPrimaryColor & 0x00ffffff) | 0xB3000000);
+            row.setTypeface(Typeface.DEFAULT);
+        }
+    }
+
     // Only framework widgets are available across the different NSG class loaders.
     @android.annotation.SuppressLint("UseSwitchCompatOrMaterialCode")
     void show(Context context) {
@@ -138,11 +175,28 @@ final class NetworkIdPanel {
         });
         content.addView(toggle, MATCH, WRAP);
 
+        int primary = toggle.getCurrentTextColor();
+        dialogPrimaryColor = primary;
+        TextView updateRow = null;
+        if (moduleVersion != null && openUpdater != null) {
+            updateRow = new TextView(themed);
+            updateRow.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            updateRow.setPadding(0, 2 * unit, 0, 2 * unit);
+            updateRow.setMinHeight(10 * unit);
+            updateRow.setGravity(Gravity.CENTER_VERTICAL);
+            updateRow.setClickable(true);
+            TypedValue ripple = new TypedValue();
+            if (themed.getTheme().resolveAttribute(android.R.attr.selectableItemBackground, ripple, true)
+                    && ripple.resourceId != 0) {
+                updateRow.setBackgroundResource(ripple.resourceId);
+            }
+            content.addView(updateRow, MATCH, WRAP);
+        }
+
         TextView text = new TextView(themed);
         text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
         text.setLineSpacing(unit, 1f);
         text.setPadding(0, 3 * unit, 0, unit);
-        int primary = toggle.getCurrentTextColor();
         text.setTextColor(primary);
         View divider = new View(themed);
         divider.setBackgroundColor((primary & 0x00ffffff) | 0x30000000);
@@ -162,11 +216,20 @@ final class NetworkIdPanel {
             if (dialogRef.get() == d) {
                 dialogRef.clear();
                 detailsRef.clear();
+                updateRowRef.clear();
             }
         });
+        if (updateRow != null) {
+            updateRow.setOnClickListener(v -> {
+                dialog.dismiss();
+                openUpdater.open(activity);
+            });
+        }
         dialog.show();
         dialogRef = new WeakReference<>(dialog);
         detailsRef = new WeakReference<>(text);
+        updateRowRef = new WeakReference<>(updateRow);
+        renderUpdateRow();
         renderDetails();
         // DeviceDefault can assign black button text even on a dark ColorOS dialog.
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(primary);
