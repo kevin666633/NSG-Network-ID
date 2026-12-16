@@ -7,11 +7,9 @@
 
 一款独立的 **LSPosed 模块**（包名 `com.nsgmod.networkid`），用于为 **Network Signal Guru（NSG，`com.qtrun.QuickTest`）** 识别当前驻留小区的设备商、共享状态与 5G 关键配置。
 
-- 整个目录可独立复制与构建，**不依赖 NSG Tweaks**。
-- 无桌面图标，不包含 Tweaks 的翻页、搜索、表格或主题改动。
+- 独立工程，可单独复制与构建，无外部模块依赖。
+- 无桌面图标，不修改 NSG 的翻页、搜索、表格或主题界面。
 - 仅读取 NSG 数据接口，**不修改 NSG 原生信令解码内容**，也不在信令列表底部或信令详情弹窗中插入额外内容。
-
-> 本项目基于 [h3nnes/nsg-tweaks](https://github.com/h3nnes/nsg-tweaks) 中的独立模块 `nsg-network-id` 二次开发，沿用其 MIT 许可证。
 
 ---
 
@@ -119,7 +117,7 @@
 ### 安装步骤
 1. 安装 `NSG-Network-ID-1.1.9.apk`（同签名旧版可直接覆盖升级；模块无桌面图标）。
 2. 在 LSPosed 中启用 **「NSG 网络识别」**，作用域仅勾选 **Network Signal Guru（`com.qtrun.QuickTest`）**。
-3. 如同时安装了带网络识别功能的 Tweaks 集成版，请先在 NSG 的 **设置 → 实验** 中关闭「NSGMod: 网络识别」，或停用旧模块；不含识别功能的 Tweaks 可正常共存。
+3. 如同时安装了其他带网络识别功能的旧模块，请先在 LSPosed 中停用以免重复显示；其他不含识别功能的 NSG 模块可正常共存。
 4. 强行停止 NSG，重新打开并开始测试或回放日志即可。
 
 ### 常见横幅状态
@@ -154,7 +152,7 @@
 ```text
 nsg-network-id/
 ├── app/     # 独立 LSPosed 模块入口、清单、资源与签名构建配置
-├── core/    # 核心解析、识别引擎、飞行模式门控、扫描器、UI 与单元测试（与 nsg-band-hook 共享）
+├── core/    # 核心解析、识别引擎、飞行模式门控、扫描器、UI 与单元测试
 ├── libs/    # libxposed-api-102.jar
 └── tools/   # 宿主兼容检查、模拟器烟雾测试、流测试与签名脚本
 ```
@@ -194,4 +192,4 @@ python tools/flow/run.py --serial emulator-5586
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源，源自 [h3nnes/nsg-tweaks](https://github.com/h3nnes/nsg-tweaks)（保留原版权声明）。
+本项目基于 [MIT License](LICENSE) 开源。
