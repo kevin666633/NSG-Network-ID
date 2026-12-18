@@ -930,6 +930,12 @@ public class NetworkIdTest {
         assertTrue(summaryNsa.contains("设备方:LTE 爱立信 / NR 华为"));
         assertTrue(summaryNsa.contains("tdd配比:8:2"));
         assertTrue(summaryNsa.contains("8:2"));
+        assertTrue(summaryNsa.contains("1024QAM"));
+        assertTrue(summaryNsa.contains("高铁专网"));
+        assertTrue(summaryNsa.contains("DSS"));
+        assertTrue(summarySa.contains("1024QAM"));
+        assertTrue(summarySa.contains("高铁专网"));
+        assertTrue(summarySa.contains("DSS"));
         assertFalse(summaryNsa.contains("波束"));
         assertFalse(summaryNsa.contains("RedCap"));
         assertFalse(summaryNsa.contains("7D1S2U"));
@@ -2090,5 +2096,26 @@ public class NetworkIdTest {
         assertTrue(validSnap.hasSufficientNrSignaling("NR-SA"));
         assertEquals("华为", validSnap.nrVendor);
         assertTrue(validSnap.hasTruncatedNrSignaling);
+    }
+
+    @Test
+    public void testCompactSummaryNetworkCapabilitiesOptional() {
+        ResultSnapshot none = new ResultSnapshot(
+                "华为", "华为", "8:2", "4波束", "支持", null, null, null, null, null);
+        String sNone = none.formatCompactSummary("NR-SA");
+        assertEquals("设备方:华为  tdd配比:8:2", sNone);
+        assertFalse(sNone.contains("1024QAM"));
+        assertFalse(sNone.contains("高铁"));
+        assertFalse(sNone.contains("DSS"));
+
+        ResultSnapshot confirmed = new ResultSnapshot(
+                "华为", "华为", "8:2", null, null, "支持", "是", "是", null, null);
+        String sConfirmed = confirmed.formatCompactSummary("NR-SA");
+        assertEquals("设备方:华为  tdd配比:8:2  1024QAM  高铁专网  DSS", sConfirmed);
+        assertEquals("设备方:华为", confirmed.formatCompactSummary("LTE"));
+
+        ResultSnapshot suspected = new ResultSnapshot(
+                null, "中兴", null, null, null, null, "疑似", "疑似", null, null);
+        assertEquals("设备方:中兴  疑似高铁专网  疑似DSS", suspected.formatCompactSummary("NR-SA"));
     }
 }

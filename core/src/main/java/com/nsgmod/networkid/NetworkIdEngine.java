@@ -201,6 +201,17 @@ public final class NetworkIdEngine {
             if (vendor != null) parts.add("设备方:" + vendor);
             if (!isLteOnly && tddSlot != null) parts.add("tdd配比:" + tddSlot);
             if (shared != null) parts.add("是否共享:" + shared);
+            if (!isLteOnly) {
+                if (dl1024Qam != null) parts.add("1024QAM");
+                if (hsr != null) {
+                    parts.add("是".equals(hsr) ? "高铁专网"
+                            : ("疑似".equals(hsr) ? "疑似高铁专网" : ("高铁专网:" + hsr)));
+                }
+                if (dss != null) {
+                    parts.add("是".equals(dss) ? "DSS"
+                            : ("疑似".equals(dss) ? "疑似DSS" : ("DSS:" + dss)));
+                }
+            }
             if (roamingShort != null) parts.add("异网漫游:" + roamingShort);
 
             if (parts.isEmpty()) return null;

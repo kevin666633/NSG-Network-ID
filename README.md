@@ -1,6 +1,6 @@
 # NSG 网络识别（NSG Network ID）
 
-[![Version](https://img.shields.io/badge/version-1.2.3-blue)](#)
+[![Version](https://img.shields.io/badge/version-1.2.4-blue)](#)
 [![Android](https://img.shields.io/badge/Android-6.0%2B%20(API%2023)-green)](#)
 [![LSPosed](https://img.shields.io/badge/Xposed%20API-102-orange)](#)
 [![License](https://img.shields.io/badge/license-MIT-lightgrey)](LICENSE)
@@ -63,7 +63,7 @@
 - **防并发崩溃**：对 NSG 的 `DataSource.printDetail` 调用进行加锁串行化，并在用户手动点开信令详情时暂停后台扫描，避免并发解码引发闪退。
 
 ### 6. 轻量展示与快捷控制
-- **顶部横幅**：在 NSG 顶部小区信息（`cgi_fragment`）下方插入一行摘要，展示 `设备方`、`tdd配比`、`是否共享`、`异网漫游`；无结果时不占用显示空间。
+- **顶部横幅**：在 NSG 顶部小区信息（`cgi_fragment`）下方插入一行摘要，展示 `设备方`、`tdd配比`、`是否共享`、`1024QAM`、`高铁专网`（含 `疑似高铁专网`）、`DSS`（含 `疑似DSS`）、`异网漫游`（未命中则不显示对应项；无结果时不占用显示空间）。
 - **详情弹窗**：点击顶部识别条，或打开右上角 **⋮ → 网络识别**（普通模式、高级模式均支持）即可查看完整信息与依据。
 - **横幅开关**：弹窗内可随时关闭/开启「显示顶部识别条」（默认开启，独立持久化保存）；关闭后后台仍继续识别，可随时从菜单查看。
 - **清除缓存**：仅清空当前识别记录并按当前位置重新扫描，不会删除 NSG 日志或设置。
@@ -121,7 +121,7 @@
 - **宿主应用**：Network Signal Guru（`com.qtrun.QuickTest`）
 
 ### 安装步骤
-1. 安装 `NSG-Network-ID-1.2.3.apk`（同签名旧版可直接覆盖升级；模块无桌面图标）。
+1. 安装 `NSG-Network-ID-1.2.4.apk`（同签名旧版可直接覆盖升级；模块无桌面图标）。
 2. 在 LSPosed 中启用 **「NSG 网络识别」**，作用域仅勾选 **Network Signal Guru（`com.qtrun.QuickTest`）**。
 3. 如同时安装了其他带网络识别功能的旧模块，请先在 LSPosed 中停用以免重复显示；其他不含识别功能的 NSG 模块可正常共存。
 4. 强行停止 NSG，重新打开并开始测试或回放日志即可。
@@ -141,7 +141,7 @@
 
 模块按 `HeaderCGIFragment` 更新方法签名、视图层次和 `DataSource` 接口动态匹配宿主，**不按 NSG 版本号硬编码放行**；仅在 `cgi_fragment` 之后、`viewpager` 之前插入顶部横幅，未找到合适位置时仍可通过右上角菜单查看。
 
-以下 NSG APK 在原有 1.1.0 兼容检查中通过了结构检查与 Android 14 模拟器验证（`1.2.3` 真机验证请以实际安装设备为准）：
+以下 NSG APK 在原有 1.1.0 兼容检查中通过了结构检查与 Android 14 模拟器验证（`1.2.4` 真机验证请以实际安装设备为准）：
 
 | NSG APK | 更新方法 | 普通 / 高级模式菜单回调与布局 |
 | --- | --- | --- |
@@ -174,7 +174,7 @@ nsg-network-id/
 ```
 
 - 调试包：`app/build/outputs/apk/debug/app-debug.apk`
-- 发布包默认未签名；如有已有签名材料，执行 `.\tools\sign-release.ps1`（输出至 `app/build/outputs/apk/release/NSG-Network-ID-1.2.3.apk`）。
+- 发布包默认未签名；如有已有签名材料，执行 `.\tools\sign-release.ps1`（输出至 `app/build/outputs/apk/release/NSG-Network-ID-1.2.4.apk`）。
 - 首次自行签名可运行 `.\tools\sign-release.ps1 -CreateKey`，密钥将保存在本机 `.signing/`（口令由 Windows DPAPI 保护，请注意妥善保管且勿提交至仓库）。不同签名不能覆盖安装。
 
 ---
