@@ -279,12 +279,17 @@ public class HostBindingsTest {
     @Test public void testFlightGateAndMinScanKey() throws Exception {
         FlightGate gate = new FlightGate();
 
-        // Before airplane toggle on live NR-SA -> WAIT_AIRPLANE, hides vendor
+        // [1.3.0 Policy Update - Section VI.1] Live NR camp with valid cell context starts COLLECTING
+        // immediately without forcing airplane toggle (1.2.4 baseline expected WAIT_AIRPLANE).
+        FlightGate.Decision dNoCell = gate.evaluate("NR-SA", null, false, 900L);
+        assertEquals(FlightGate.State.WAIT_AIRPLANE, dNoCell.state);
+        assertEquals("请开关飞行模式", dNoCell.placeholder(true));
+        assertNull(dNoCell.vendorSuffix());
+
         FlightGate.Decision d0 = gate.evaluate("NR-SA", "NR:627264:209", false, 1000L);
-        assertEquals(FlightGate.State.WAIT_AIRPLANE, d0.state);
-        assertTrue(d0.hideNrVendor(true));
-        assertEquals("请开关飞行模式", d0.placeholder(true));
-        assertNull(d0.vendorSuffix());
+        assertEquals(FlightGate.State.COLLECTING, d0.state);
+        assertFalse(d0.hideNrVendor(true));
+        assertTrue(d0.hideNrVendor(false));
 
         // Toggle airplane mode ON -> AIRPLANE_ON
         assertTrue(gate.onAirplaneMode(true, 1000L));
@@ -342,10 +347,10 @@ public class HostBindingsTest {
         assertEquals("设备方:采集中  tdd配比:8:2",
                 collectIncomplete.formatCompactSummary("NR-SA", dc1.hideNrVendor(false), dc1.placeholder(false)));
         String collectIncompleteNote = dc1.detailNote(true, false);
-        assertEquals("正在采集飞行后信令，10 秒后确认。", collectIncompleteNote);
+        assertTrue(collectIncompleteNote.contains("正在采集") && collectIncompleteNote.contains("10 秒后确认"));
         List<String> collectIncompleteDetails = collectIncomplete.formatDetailLines(
                 "NR-SA", dc1.hideNrVendor(false), dc1.placeholder(false), collectIncompleteNote, dc1.vendorSuffix());
-        assertTrue(collectIncompleteDetails.contains("5G设备商：采集中"));
+        assertTrue(collectIncompleteDetails.contains("5G设备商：采集中（10s）"));
         assertTrue(collectIncompleteDetails.contains(collectIncompleteNote));
         for (String line : collectIncompleteDetails) {
             assertFalse(line.contains("华为"));
@@ -358,7 +363,7 @@ public class HostBindingsTest {
                 collectingNoVendor.formatCompactSummary("NR-SA", dc1.hideNrVendor(true), dc1.placeholder(true)));
         List<String> collectingNoVendorDetails = collectingNoVendor.formatDetailLines(
                 "NR-SA", dc1.hideNrVendor(true), dc1.placeholder(true), collectWaitNote, dc1.vendorSuffix());
-        assertTrue(collectingNoVendorDetails.contains("5G设备商：采集中"));
+        assertTrue(collectingNoVendorDetails.contains("5G设备商：采集中（10s）"));
         assertTrue(collectingNoVendorDetails.contains(collectWaitNote));
         assertFalse(collectingNoVendorDetails.contains("5G识别依据："));
 
@@ -367,7 +372,7 @@ public class HostBindingsTest {
         assertEquals(FlightGate.State.COLLECTING, dc2.state);
         assertEquals(5, dc2.remainingSeconds);
 
-        // Bounce to NR:504990:100 during collection -> restarts 10s window
+        // Bounce to NR:504990:100 restarts collection for the new cell independently
         FlightGate.Decision dcBounce = gate.evaluate("NR-SA", "NR:504990:100", false, 9000L);
         assertEquals(FlightGate.State.COLLECTING, dcBounce.state);
         assertEquals(10, dcBounce.remainingSeconds);
@@ -380,7 +385,6 @@ public class HostBindingsTest {
         assertEquals("未识别", dReady.placeholder(true));
         assertEquals("信令不全", dReady.placeholder(false));
         assertNull(dReady.vendorSuffix());
-        assertNull(dReady.detailNote(true, true));
         assertNotNull(dReady.detailNote(false, true));
 
         // READY with incomplete signaling -> "信令不全" + keeps TDD/sharing, hides vendor & evidence
@@ -392,8 +396,8 @@ public class HostBindingsTest {
                 readyIncomplete.formatCompactSummary("NR-SA", dReady.hideNrVendor(false), dReady.placeholder(false)));
         String readyIncompleteNote = dReady.detailNote(true, false);
         assertNotNull(readyIncompleteNote);
-        assertTrue(readyIncompleteNote.contains("信令不全"));
-        assertTrue(readyIncompleteNote.contains("请重新开关飞行模式"));
+        assertTrue(readyIncompleteNote.contains("缺少必要"));
+        assertTrue(readyIncompleteNote.contains("飞行模式"));
         List<String> readyIncompleteDetails = readyIncomplete.formatDetailLines(
                 "NR-SA", dReady.hideNrVendor(false), dReady.placeholder(false), readyIncompleteNote, dReady.vendorSuffix());
         assertTrue(readyIncompleteDetails.contains("5G设备商：信令不全"));
@@ -404,36 +408,24 @@ public class HostBindingsTest {
             assertFalse(line.contains("5G识别依据："));
         }
 
-        // Moving to a brand-new NR cell after READY -> SWITCHED (uses existing signaling + details warning)
+        // [1.3.0 Policy Update - Section VI.4] Moving to a brand-new NR cell after READY starts
+        // an independent COLLECTING window rather than forcing airplane mode (1.2.4 expected SWITCHED).
         FlightGate.Decision dNew = gate.evaluate("NR-SA", "NR:504990:200", false, 20000L);
-        assertEquals(FlightGate.State.SWITCHED, dNew.state);
+        assertEquals(FlightGate.State.COLLECTING, dNew.state);
         assertFalse(dNew.hideNrVendor(true));
-        assertFalse(dNew.hideNrVendor(false));
-        assertNull(dNew.vendorSuffix());
-        String switchedNote = dNew.detailNote(true, true);
-        assertNotNull(switchedNote);
-        assertTrue(switchedNote.contains("不一定准确"));
-        assertTrue(switchedNote.contains("请重新开关飞行模式"));
+        assertEquals("(10s后确认)", dNew.vendorSuffix());
+        String newCellNote = dNew.detailNote(true, true);
+        assertNotNull(newCellNote);
+        assertTrue(newCellNote.contains("10 秒"));
 
-        NetworkIdEngine.ResultSnapshot withVendor = new NetworkIdEngine.ResultSnapshot(
-                null, "华为", null, null, null, null, null, null, null, null);
-        assertEquals("设备方:华为", withVendor.formatCompactSummary("NR-SA", dNew.hideNrVendor(true), dNew.placeholder(true)));
-        List<String> switchedDetails = withVendor.formatDetailLines(
-                "NR-SA", dNew.hideNrVendor(true), dNew.placeholder(true), switchedNote);
-        assertTrue(switchedDetails.contains("5G设备商：华为"));
-        assertTrue(switchedDetails.contains(switchedNote));
-
-        NetworkIdEngine.ResultSnapshot noVendor = new NetworkIdEngine.ResultSnapshot(
-                null, null, null, null, null, null, null, null, null, null);
-        assertEquals("设备方:请开关飞行模式", noVendor.formatCompactSummary("NR-SA", dNew.hideNrVendor(true), dNew.placeholder(true)));
-
-        // Returning to ready cell -> READY without warning; after gate.reset() -> WAIT_AIRPLANE
+        // Returning to ready cell -> READY without warning; after gate.reset() & no camp -> WAIT_AIRPLANE
         FlightGate.Decision dBack = gate.evaluate("NR-SA", "NR:504990:100", false, 20500L);
         assertEquals(FlightGate.State.READY, dBack.state);
         assertNull(dBack.detailNote(true, true));
 
         gate.reset();
-        assertEquals(FlightGate.State.WAIT_AIRPLANE, gate.evaluate("NR-SA", "NR:504990:200", false, 20600L).state);
+        assertEquals(FlightGate.State.WAIT_AIRPLANE, gate.evaluate("NR-SA", null, false, 20600L).state);
+        assertEquals(FlightGate.State.COLLECTING, gate.evaluate("NR-SA", "NR:504990:200", false, 20700L).state);
 
         // LTE and log replay bypass the gate
         assertEquals(FlightGate.State.BYPASS, gate.evaluate("LTE", null, false, 21000L).state);

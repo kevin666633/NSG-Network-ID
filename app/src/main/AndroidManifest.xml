@@ -25,6 +25,16 @@
             android:theme="@android:style/Theme.DeviceDefault.Dialog.Alert"
             tools:ignore="ExportedActivity" />
 
+        <activity
+            android:name=".SampleExportActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:label="@string/export_title"
+            android:launchMode="singleTop"
+            android:theme="@android:style/Theme.DeviceDefault.Dialog.Alert"
+            tools:ignore="ExportedActivity" />
+
         <provider
             android:name=".UpdateApkProvider"
             android:authorities="com.nsgmod.networkid.updateprovider"

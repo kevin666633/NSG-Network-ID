@@ -330,7 +330,8 @@ public class NetworkIdTest {
         assertEquals("中兴", sZte2.nrVendor);
         assertTrue(sZte2.nrEvidence.contains("能力查询SUL仅含n95+n98"));
 
-        // 3. Extra SUL n80 alongside n95+n98: without maxCarriers -> null; with maxCarriers -> 华为
+        // 3. [1.3.0 Bugfix - Section 3.2] Extra SUL n80 alongside n95+n98: separate enquiries must NOT stitch;
+        // single enquiry carrying BOTH maxCarriers + SUL n80 confirms 华为 (protected 6-pt strong rule).
         NetworkIdEngine eExtra = new NetworkIdEngine();
         CellContext cExtra = new CellContext("46000", null, null, 504990, 582);
         eExtra.ingest(SignalingParser.parse("UECapabilityEnquiry",
@@ -340,9 +341,16 @@ public class NetworkIdTest {
         assertNull(eExtra.getResult(cExtra).nrVendor);
         eExtra.ingest(SignalingParser.parse("UECapabilityEnquiry",
                 "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n"), cExtra);
+        assertNull("Separate maxCarriers enquiry must NOT stitch with earlier SUL band enquiry",
+                eExtra.getResult(cExtra).nrVendor);
+        eExtra.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n"
+                        + "    bandNR : 28\n    bandNR : 41\n    bandNR : 79\n"
+                        + "    bandNR : 80\n    bandNR : 95\n    bandNR : 98\n"), cExtra);
         assertEquals("华为", eExtra.getResult(cExtra).nrVendor);
 
-        // 4. Split enquiry: n95 alone -> null; +n98 -> 中兴; +n83 -> null; +maxCarriers -> 华为
+        // 4. [1.3.0 Bugfix - Section 3.2] Separate enquiries with n95 then n98 must NOT stitch into ZTE strong rule;
+        // single enquiry with n95+n98 confirms 中兴, and single enquiry with maxCarriers+n83 confirms 华为.
         NetworkIdEngine eSplit = new NetworkIdEngine();
         CellContext cSplit = new CellContext("46000", null, null, 504990, 583);
         eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
@@ -350,12 +358,17 @@ public class NetworkIdTest {
         assertNull(eSplit.getResult(cSplit).nrVendor);
         eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
                 "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 98\n"), cSplit);
+        assertNull("Separate n95 and n98 enquiries must NOT stitch into strong ZTE SUL combo",
+                eSplit.getResult(cSplit).nrVendor);
+        eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 95\n    bandNR : 98\n"), cSplit);
         assertEquals("中兴", eSplit.getResult(cSplit).nrVendor);
         eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
                 "ueCapabilityEnquiry\n  frequencyBandListFilter\n    bandNR : 83\n"), cSplit);
         assertNull(eSplit.getResult(cSplit).nrVendor);
         eSplit.ingest(SignalingParser.parse("UECapabilityEnquiry",
-                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n"), cSplit);
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n"
+                        + "    bandNR : 83\n"), cSplit);
         assertEquals("华为", eSplit.getResult(cSplit).nrVendor);
 
         // 5. n95+n98 still suppresses Datang's no-SUL scoring
@@ -371,9 +384,11 @@ public class NetworkIdTest {
 
     @Test
     public void testWeakCluesAloneYieldSuspectedVendor() {
+        // [1.3.0 Rule Update - Section V.5] Single-beam SSB alone is auxiliary only and requires
+        // independent primary Ericsson evidence (1.2.4 baseline yielded "疑似爱立信" without primary clue).
         String[][] weakSib1Cases = {
                 {"servingCellConfigCommon\n  ranac : 12\n", "疑似中兴"},
-                {"servingCellConfigCommon\n  ssb-PositionsInBurst\n    inOneGroup : '10000000'B\n", "疑似爱立信"},
+                {"servingCellConfigCommon\n  ssb-PositionsInBurst\n    inOneGroup : '10000000'B\n", null},
                 {"servingCellConfigCommon\n  ims-EmergencySupport : true\n", "疑似大唐"},
                 {"servingCellConfigCommon\n  msg1-FrequencyStart : 11\n", "疑似华为"},
                 {"servingCellConfigCommon\n  msg1-FrequencyStart : 2\n", "疑似中兴"},
@@ -385,10 +400,16 @@ public class NetworkIdTest {
             engine.ingest(SignalingParser.parse("SIB1", weakSib1Cases[i][0]), ctx);
             ResultSnapshot snap = engine.getResult(ctx);
             assertEquals(weakSib1Cases[i][1], snap.nrVendor);
-            if ("疑似爱立信".equals(weakSib1Cases[i][1])) {
-                assertTrue(snap.nrEvidence.contains("SSB仅单波束"));
-            }
         }
+        // Control: single-beam WITH independent primary Ericsson clue (e.g. omitEN-DC) retains "SSB仅单波束"
+        NetworkIdEngine erWithBeam = new NetworkIdEngine();
+        CellContext cErBeam = new CellContext("46000", null, null, 504990, 97);
+        erWithBeam.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  ssb-PositionsInBurst\n    inOneGroup : '10000000'B\n"), cErBeam);
+        erWithBeam.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  omitEN-DC : true\n"), cErBeam);
+        assertEquals("爱立信", erWithBeam.getResult(cErBeam).nrVendor);
+        assertTrue(erWithBeam.getResult(cErBeam).nrEvidence.contains("SSB仅单波束"));
 
         NetworkIdEngine nokiaBandOnly = new NetworkIdEngine();
         CellContext ctxNokia = new CellContext("46000", null, null, 504990, 98);
@@ -406,12 +427,20 @@ public class NetworkIdTest {
 
     @Test
     public void testStrongSingleCluesAndUpgradeToConfirmed() {
-        // RRCSetup missing pucch-PowerControl alone -> confirmed 爱立信
+        // [1.3.0 Rule Update - Section V.5] Missing pucch-PowerControl requires explicit active pucch-Config
+        // and alone gives 2.0 pts ("疑似爱立信", 1.2.4 baseline confirmed on bare uplinkConfig alone).
+        NetworkIdEngine eSetupBare = new NetworkIdEngine();
+        CellContext cSetupBare = new CellContext("46000", null, null, 504990, 109);
+        eSetupBare.ingest(SignalingParser.parse("RRCSetup",
+                "rrcSetup\n  masterCellGroup\n    spCellConfig\n      spCellConfigDedicated\n        uplinkConfig\n"), cSetupBare);
+        assertNull(eSetupBare.getResult(cSetupBare).nrVendor);
+
         NetworkIdEngine eSetup = new NetworkIdEngine();
         CellContext cSetup = new CellContext("46000", null, null, 504990, 110);
         eSetup.ingest(SignalingParser.parse("RRCSetup",
-                "rrcSetup\n  masterCellGroup\n    spCellConfig\n      spCellConfigDedicated\n        uplinkConfig\n"), cSetup);
-        assertEquals("爱立信", eSetup.getResult(cSetup).nrVendor);
+                "rrcSetup\n  masterCellGroup\n    spCellConfig\n      spCellConfigDedicated\n        uplinkConfig\n"
+                        + "          initialUplinkBWP\n            pucch-Config -> setup\n"), cSetup);
+        assertEquals("疑似爱立信", eSetup.getResult(cSetup).nrVendor);
 
         // omitEN-DC : true alone -> confirmed 爱立信
         NetworkIdEngine eOmit = new NetworkIdEngine();
@@ -427,7 +456,8 @@ public class NetworkIdTest {
                 "servingCellConfigCommon\n  supplementaryUplink : {}\n"), cSibSul);
         assertEquals("华为", eSibSul.getResult(cSibSul).nrVendor);
 
-        // UECapabilityEnquiry with SUL band (n80) alone (no maxCarriers) -> null; with maxCarriers -> 华为
+        // [1.3.0 Bugfix - Section 3.2] SUL band (n80) alone -> null; separate maxCarriers alone -> must NOT stitch;
+        // single UECapabilityEnquiry carrying BOTH maxCarriers + SUL band (n80) confirms 华为 alone (6-pt strong).
         NetworkIdEngine eCapSul = new NetworkIdEngine();
         CellContext cCapSul = new CellContext("46000", null, null, 504990, 113);
         eCapSul.ingest(SignalingParser.parse("UECapabilityEnquiry",
@@ -435,6 +465,10 @@ public class NetworkIdTest {
         assertNull(eCapSul.getResult(cCapSul).nrVendor);
         eCapSul.ingest(SignalingParser.parse("UECapabilityEnquiry",
                 "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n"), cCapSul);
+        assertNull("Cross-enquiry maxCarriers + n80 must NOT confirm Huawei",
+                eCapSul.getResult(cCapSul).nrVendor);
+        eCapSul.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 4\n  frequencyBandListFilter\n    bandNR : 80\n"), cCapSul);
         assertEquals("华为", eCapSul.getResult(cCapSul).nrVendor);
 
         // Huawei p0 semantics: p0-nominal=-100 alone -> null; p0-NominalWithGrant=-74 alone -> 疑似华为
@@ -468,20 +502,31 @@ public class NetworkIdTest {
         assertEquals("疑似华为", sHwFullP0.nrVendor);
         assertTrue(sHwFullP0.nrEvidence.contains("p0-nominal=-100, p0-WithGrant=-74"));
 
+        // [1.3.0 Rule Update - Section V.3] p0-NominalWithGrant=-74 (2.0) + msg1=11 (1.0) = 3.0 pts
+        // in single group SIB1 (< 5.0 confirmation min) -> "疑似华为"; confirmed with 2nd independent group.
         NetworkIdEngine eHwNoNominal = new NetworkIdEngine();
         CellContext cHwNoNominal = new CellContext("46000", null, null, 504990, 129);
         eHwNoNominal.ingest(SignalingParser.parse("SIB1",
                 "servingCellConfigCommon\n  p0-NominalWithGrant : -74\n  msg1-FrequencyStart : 11\n"),
                 cHwNoNominal);
         ResultSnapshot sHwNoNominal = eHwNoNominal.getResult(cHwNoNominal);
-        assertEquals("华为", sHwNoNominal.nrVendor);
+        assertEquals("疑似华为", sHwNoNominal.nrVendor);
         assertTrue(sHwNoNominal.nrEvidence.contains("p0-WithGrant=-74"));
+        eHwNoNominal.ingest(SignalingParser.parse("RRCSetup",
+                "rrcSetup\n  masterCellGroup\n    pucch-PowerControl\n      deltaF-PUCCH-f2 : 1\n      deltaF-PUCCH-f3 : 3\n"),
+                cHwNoNominal);
+        assertEquals("华为", eHwNoNominal.getResult(cHwNoNominal).nrVendor);
 
-        // msg1-FrequencyStart : 2 (+2) + ranac : 1 (+1) -> confirmed 中兴
+        // [1.3.0 Rule Update - Section V.3] msg1=2 (1.0) + ranac=1 (1.0) = 2.0 pts (< 5.0) -> "疑似中兴";
+        // confirmed with strong PUCCH or p0=-76/-96.
         NetworkIdEngine eZteUpgrade = new NetworkIdEngine();
         CellContext cZteUpgrade = new CellContext("46001", null, null, 627264, 114);
         eZteUpgrade.ingest(SignalingParser.parse("SIB1",
                 "servingCellConfigCommon\n  msg1-FrequencyStart : 2\n  ranac : 1\n"), cZteUpgrade);
+        assertEquals("疑似中兴", eZteUpgrade.getResult(cZteUpgrade).nrVendor);
+        eZteUpgrade.ingest(SignalingParser.parse("RRCReconfiguration",
+                "dl-dcch -> c1 -> rrcReconfiguration\n  masterCellGroup\n    spCellConfig\n      spCellConfigDedicated\n        pucch-PowerControl\n          deltaF-PUCCH-f0 : 0\n          deltaF-PUCCH-f1 : -3\n          deltaF-PUCCH-f2 : 6\n          deltaF-PUCCH-f3 : 0\n          deltaF-PUCCH-f4 : 0\n"),
+                cZteUpgrade);
         assertEquals("中兴", eZteUpgrade.getResult(cZteUpgrade).nrVendor);
 
         // p0=-100/-74 (Huawei=2, Datang=2) + single-beam (Ericsson=1) -> still "华为/大唐"
@@ -529,9 +574,13 @@ public class NetworkIdTest {
         assertEquals("疑似中兴", s1878.nrVendor);
         assertTrue(String.join("\n", s1878.nrEvidence).contains("n1+n8+n78"));
 
-        // n1+n5+n8+n78 (+1) + msg1-FrequencyStart : 2 (+2) -> confirmed 中兴
+        // [1.3.0 Rule Update - Section V.3] n1+n5+n8+n78 (1.0) + msg1=2 (1.0) = 2.0 pts (< 5.0 min) -> "疑似中兴";
+        // confirmed when adding strong ZTE evidence such as p0=-76/-96 or PUCCH 0/-3/6/0/0.
         e15878.ingest(SignalingParser.parse("SIB1",
                 "servingCellConfigCommon\n  msg1-FrequencyStart : 2\n"), c15878);
+        assertEquals("疑似中兴", e15878.getResult(c15878).nrVendor);
+        e15878.ingest(SignalingParser.parse("SIB1",
+                "servingCellConfigCommon\n  p0-nominal : -76\n  p0-NominalWithGrant : -96\n"), c15878);
         assertEquals("中兴", e15878.getResult(c15878).nrVendor);
 
         // Suppressed when Huawei maxCarriers + SUL is present
@@ -729,13 +778,21 @@ public class NetworkIdTest {
                 "servingCellConfigCommon\n  frequencyShift7p5khz : true\n"), nrCtx);
         assertEquals("疑似", e2.getResult(nrCtx).dss);
 
-        // 3. Plus LTE mbsfn-SubframeConfigList on same PLMN -> confirmed ("是")
-        CellContext lteCtx = new CellContext("46000", 1850, 10, null, null);
+        // [1.3.0 Rule Update - Section IV.4] Unrelated LTE B3 1850 MBSFN must NOT upgrade NR n28 151600
+        // (1.2.4 matched PLMN-only without checking RF spectrum overlap).
+        CellContext lteNonOverlap = new CellContext("46000", 1850, 10, null, null);
         e2.ingest(SignalingParser.parse("SIB2",
-                "mbsfn-SubframeConfigList\n  MBSFN-SubframeConfig\n    radioframeAllocationPeriod : n4\n"), lteCtx);
+                "mbsfn-SubframeConfigList\n  MBSFN-SubframeConfig\n    radioframeAllocationPeriod : n4\n"), lteNonOverlap);
+        assertEquals("疑似", e2.getResult(nrCtx).dss);
+
+        // 3b. Spectrum-overlapping LTE B28 (9210 = 758 MHz) with same PCI on same PLMN -> confirmed ("是")
+        CellContext lteOverlap = new CellContext("46000", 9210, 10, null, null);
+        e2.ingest(SignalingParser.parse("SIB2",
+                "mbsfn-SubframeConfigList\n  MBSFN-SubframeConfig\n    radioframeAllocationPeriod : n4\n"), lteOverlap);
         assertEquals("是", e2.getResult(nrCtx).dss);
 
         // 4. LTE mbsfn-SubframeConfigList alone -> null
+        CellContext lteCtx = new CellContext("46000", 9210, 10, null, null);
         NetworkIdEngine e3 = new NetworkIdEngine();
         e3.ingest(SignalingParser.parse("SIB2",
                 "mbsfn-SubframeConfigList\n  MBSFN-SubframeConfig\n    radioframeAllocationPeriod : n4\n"), lteCtx);
@@ -843,8 +900,10 @@ public class NetworkIdTest {
                         + "  p0-NominalWithGrant : -100\n"
                         + "  highSpeedMeasFlag-r16 : true\n"), cellA);
 
+        // [1.3.0 Rule Update - Section V.5] Standalone p0=-110/-100 gives calibratable 2.5 pts ("疑似诺基亚"),
+        // confirming with SR 8 / Beta / band hint (1.2.4 gave flat 5 pts).
         assertEquals("华为", engine.getResult(cellA).lteVendor);
-        assertEquals("诺基亚", engine.getResult(cellA).nrVendor);
+        assertEquals("疑似诺基亚", engine.getResult(cellA).nrVendor);
         assertEquals("是", engine.getResult(cellA).hsr);
 
         // Cell B must remain completely clean!
@@ -939,10 +998,12 @@ public class NetworkIdTest {
         assertFalse(summaryNsa.contains("波束"));
         assertFalse(summaryNsa.contains("RedCap"));
         assertFalse(summaryNsa.contains("7D1S2U"));
+        // [1.3.0 Policy Update - Section VII.4] Top banner remains concise without beams/RedCap/slot syntax,
+        // while Details dialog displays SSB configured beams and RedCap 1Rx/2Rx status cleanly.
         String detailAll = String.join("\n", details);
         assertTrue(detailAll.contains("识别依据"));
-        assertFalse(detailAll.contains("波束"));
-        assertFalse(detailAll.contains("RedCap"));
+        assertTrue(detailAll.contains("SSB波束"));
+        assertTrue(detailAll.contains("RedCap"));
     }
 
     // -----------------------------------------------------------------------
@@ -1005,12 +1066,15 @@ public class NetworkIdTest {
                 parsed.packetFrequency, parsed.packetPci);
         engine.ingest(parsed, ctx);
 
+        // [1.3.0 Policy Update - Section V.5 & VII.4] Single-beam without primary Ericsson clue
+        // cannot stand alone as vendor evidence, while beam count and RedCap status remain visible.
         ResultSnapshot snap = engine.getResult(ctx);
         String sum = snap.formatCompactSummary("NR-SA");
         assertTrue(sum == null || (!sum.contains("波束") && !sum.contains("RedCap")));
         assertNull(snap.hsr);
-        assertEquals("疑似爱立信", snap.nrVendor);
-        assertTrue(snap.nrEvidence.contains("SSB仅单波束"));
+        assertNull(snap.nrVendor);
+        assertEquals("1波束", snap.ssbBeams);
+        assertEquals("支持", snap.redCap);
     }
 
     @Test
@@ -1247,11 +1311,11 @@ public class NetworkIdTest {
         assertEquals("7:3", snapA.tddSlot);
         assertEquals("是", snapA.shared);
 
-        // Target cell B immediately has its new TDD ratio (8:2) and vendor clues (诺基亚),
+        // Target cell B immediately has its new TDD ratio (8:2) and Nokia p0 (-110/-100 -> 疑似诺基亚 in 1.3.0),
         // without leaking cell A's shared status!
         ResultSnapshot snapB = engine.getResult(cellB);
         assertEquals("8:2", snapB.tddSlot);
-        assertEquals("诺基亚", snapB.nrVendor);
+        assertEquals("疑似诺基亚", snapB.nrVendor);
         assertNull(snapB.shared);
     }
 
@@ -1582,7 +1646,8 @@ public class NetworkIdTest {
                         + "servingCellConfigCommon\n"
                         + "  p0-nominal : -110\n"
                         + "  p0-NominalWithGrant : -100\n"), kddiCtx, 100L);
-        assertEquals("诺基亚", engine.getResult(kddiCtx).nrVendor);
+        // [1.3.0 Rule Update - Section V.5] Nokia p0=-110/-100 starts at 2.5 pts ("疑似诺基亚")
+        assertEquals("疑似诺基亚", engine.getResult(kddiCtx).nrVendor);
 
         engine.ingest(SignalingParser.parse("DL_DCCH / RRCReconfiguration",
                 "NR5G RRC OTA Packet\n"
@@ -1615,7 +1680,8 @@ public class NetworkIdTest {
                         + "     pdcch-DMRS-ScramblingID : 1217\n"), cuCtx);
         assertEquals("爱立信", cuEngine.getResult(cuCtx).nrVendor);
 
-        // Non-matching scrambling ID (== PCI like Samsung, or Nokia random 38125) must NOT trigger Ericsson
+        // [1.3.0 Rule Update - Section V.5] Scrambling ID == PCI (209 == 209) triggers Samsung (+2.0 -> "疑似三星",
+        // never Ericsson; 1.2.4 baseline had no Samsung rule so yielded null). Random 38125 alone remains null.
         NetworkIdEngine nonEricsson = new NetworkIdEngine();
         CellContext samCtx = new CellContext("46000", null, null, 504990, 209);
         nonEricsson.ingest(SignalingParser.parse("DL_DCCH / RRCReconfiguration",
@@ -1626,7 +1692,18 @@ public class NetworkIdTest {
                         + "    pdcch-Config -> setup\n"
                         + "     pdcch-DMRS-ScramblingID : 209\n"
                         + "     pdcch-DMRS-ScramblingID : 38125\n"), samCtx);
-        assertNull(nonEricsson.getResult(samCtx).nrVendor);
+        assertEquals("疑似三星", nonEricsson.getResult(samCtx).nrVendor);
+
+        NetworkIdEngine randomScramOnly = new NetworkIdEngine();
+        CellContext rndCtx = new CellContext("46000", null, null, 504990, 209);
+        randomScramOnly.ingest(SignalingParser.parse("DL_DCCH / RRCReconfiguration",
+                "dl-dcch -> c1 -> rrcReconfiguration\n"
+                        + " masterCellGroup\n"
+                        + "  spCellConfig\n"
+                        + "   spCellConfigDedicated\n"
+                        + "    pdcch-Config -> setup\n"
+                        + "     pdcch-DMRS-ScramblingID : 38125\n"), rndCtx);
+        assertNull(randomScramOnly.getResult(rndCtx).nrVendor);
 
         // SCell pdcch-DMRS-ScramblingID inside sCellToAddModList must NOT pollute PCell
         NetworkIdEngine scellIsolated = new NetworkIdEngine();
@@ -1777,7 +1854,8 @@ public class NetworkIdTest {
 
     @Test
     public void testDatangUseFullResumeIdAndEricssonP0Minus104() {
-        // Real Datang SIB1: p0-nominal=-100 (no WithGrant), single-beam, ims-EmergencySupport, useFullResumeID
+        // [1.3.0 Rule Update - Section V.5] useFullResumeID + ims-EmergencySupport alone cannot confirm Datang
+        // (1.2.4 allowed SIB1 alone to confirm); yields "疑似大唐" until combined with UECap no-SUL or PUCCH f3=6.
         NetworkIdEngine eDtReal = new NetworkIdEngine();
         CellContext cDtReal = new CellContext("46000", null, null, 504990, 401);
         eDtReal.ingest(SignalingParser.parse("SIB1",
@@ -1789,15 +1867,21 @@ public class NetworkIdTest {
                         + "  ims-EmergencySupport : true\n"
                         + "  useFullResumeID : true\n"), cDtReal);
         ResultSnapshot sDtReal = eDtReal.getResult(cDtReal);
-        assertEquals("大唐", sDtReal.nrVendor);
+        assertEquals("疑似大唐", sDtReal.nrVendor);
         assertTrue(sDtReal.nrEvidence.contains("SIB1 useFullResumeID=true"));
         assertTrue(sDtReal.nrEvidence.contains("SIB1 ims-EmergencySupport=true"));
+        eDtReal.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 2\n  frequencyBandListFilter\n    bandNR : 41\n"), cDtReal);
+        assertEquals("大唐", eDtReal.getResult(cDtReal).nrVendor);
 
-        // useFullResumeID : true + p0-nominal : -100 (without ims-EmergencySupport) -> 大唐
+        // useFullResumeID : true alone (+p0=-100) -> "疑似大唐", confirms when paired with complete no-SUL enquiry
         NetworkIdEngine eDtMin = new NetworkIdEngine();
         CellContext cDtMin = new CellContext("46000", null, null, 504990, 402);
         eDtMin.ingest(SignalingParser.parse("SIB1",
                 "servingCellConfigCommon\n  p0-nominal : -100\n  useFullResumeID : true\n"), cDtMin);
+        assertEquals("疑似大唐", eDtMin.getResult(cDtMin).nrVendor);
+        eDtMin.ingest(SignalingParser.parse("UECapabilityEnquiry",
+                "ueCapabilityEnquiry\n  maxCarriersRequestedDL : 2\n  frequencyBandListFilter\n    bandNR : 41\n"), cDtMin);
         assertEquals("大唐", eDtMin.getResult(cDtMin).nrVendor);
 
         // useFullResumeID : true with Huawei supplementaryUplink -> 华为 (Datang suppressed by SUL)

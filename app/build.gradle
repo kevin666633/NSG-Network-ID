@@ -10,8 +10,8 @@ android {
         applicationId = 'com.nsgmod.networkid'
         minSdk = 23
         targetSdk = 37
-        versionCode = 16
-        versionName = '1.2.4'
+        versionCode = 20
+        versionName = '1.3.0'
     }
 
     sourceSets {

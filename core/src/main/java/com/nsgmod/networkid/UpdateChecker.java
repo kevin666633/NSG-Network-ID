@@ -28,6 +28,7 @@ final class UpdateChecker {
     static final String WEB_RELEASES_URL = "https://github.com/" + REPO + "/releases";
     static final String MODULE_PACKAGE = "com.nsgmod.networkid";
     static final String UPDATE_ACTIVITY = "com.nsgmod.networkid.UpdateActivity";
+    static final String EXPORT_ACTIVITY = "com.nsgmod.networkid.SampleExportActivity";
     static final long CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L;
 
     private static final int CONNECT_TIMEOUT_MS = 8_000;
@@ -448,6 +449,38 @@ final class UpdateChecker {
             }
         }
         return out.toString(StandardCharsets.UTF_8.name());
+    }
+
+    static Object parseJsonForInternal(String json) {
+        if (json == null || json.isEmpty()) return null;
+        return new JsonParser(json).parse();
+    }
+
+    enum UpgradeRejectReason {
+        OK,
+        PACKAGE_MISMATCH,
+        VERSION_NOT_HIGHER,
+        SIGNATURE_MISSING,
+        SIGNATURE_MISMATCH
+    }
+
+    static UpgradeRejectReason verifyUpgradeMeta(String expectedPkg, String archivePkg,
+                                                   long installedVersionCode, long archiveVersionCode,
+                                                   java.util.Set<String> installedSigners,
+                                                   java.util.Set<String> archiveSigners) {
+        if (expectedPkg == null || !expectedPkg.equals(archivePkg)) {
+            return UpgradeRejectReason.PACKAGE_MISMATCH;
+        }
+        if (archiveVersionCode <= installedVersionCode) {
+            return UpgradeRejectReason.VERSION_NOT_HIGHER;
+        }
+        if (installedSigners == null || installedSigners.isEmpty() || archiveSigners == null || archiveSigners.isEmpty()) {
+            return UpgradeRejectReason.SIGNATURE_MISSING;
+        }
+        if (!installedSigners.equals(archiveSigners)) {
+            return UpgradeRejectReason.SIGNATURE_MISMATCH;
+        }
+        return UpgradeRejectReason.OK;
     }
 
     private static String validatedHttpsHost(String rawUrl) {

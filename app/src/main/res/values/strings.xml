@@ -2,5 +2,47 @@
 <resources>
     <string name="app_name">NSG 网络识别</string>
     <string name="update_title">检查更新</string>
-    <string name="module_description">在 NSG 右上角的「网络识别」菜单查看小区识别结果和依据、控制顶部识别条显示或清除识别缓存。</string>
+    <string name="export_title">导出脱敏样本</string>
+    <string name="module_description">在 NSG 右上角的「网络识别」菜单查看小区识别结果和依据、历史记录、脱敏样本导出、控制顶部识别条显示或清除识别缓存。</string>
+
+    <string name="update_header_title">NSG 网络识别 · 检查更新</string>
+    <string name="update_current_version">当前版本：v%1$s（%2$d）</string>
+    <string name="update_install_hint">安装完成后请强行停止并重新打开 NSG 生效。</string>
+    <string name="update_btn_close">关闭</string>
+    <string name="update_status_checking">正在连接 GitHub Releases 检查更新…</string>
+    <string name="update_error_no_release">未找到可用的正式版本信息</string>
+    <string name="update_found_new_version">发现新版本：v%1$s%2$s</string>
+    <string name="update_found_size">（%1$s）</string>
+    <string name="update_btn_download_install">下载并安装</string>
+    <string name="update_btn_open_web">打开网页</string>
+    <string name="update_status_latest">当前已是最新版本（v%1$s）。</string>
+    <string name="update_btn_recheck">重新检查</string>
+    <string name="update_btn_open_releases">打开 Releases</string>
+    <string name="update_status_check_failed">检查失败：%1$s</string>
+    <string name="update_btn_retry">重试</string>
+    <string name="update_status_downloading">正在下载 v%1$s 安装包…</string>
+    <string name="update_progress_preparing">准备下载…</string>
+    <string name="update_btn_cancel">取消</string>
+    <string name="update_progress_ratio">%1$s / %2$s（%3$d%%）</string>
+    <string name="update_progress_bytes">已下载 %1$s</string>
+    <string name="update_status_verified">下载并校验完成（签名与完整性校验通过）。</string>
+    <string name="update_btn_install_now">立即安装</string>
+    <string name="update_status_download_failed">下载失败：%1$s</string>
+    <string name="update_btn_retry_download">重试下载</string>
+    <string name="update_status_cache_expired">安装包缓存已失效，请重新下载。</string>
+    <string name="update_status_need_unknown_sources">请先在系统设置中允许「NSG 网络识别」安装未知应用，返回后将自动继续安装。</string>
+    <string name="update_status_open_settings_failed">无法打开安装权限设置，请手动前往系统设置开启，或点击「打开网页」下载安装。</string>
+    <string name="update_status_installer_failed">无法拉起系统安装器：%1$s</string>
+    <string name="update_status_no_browser">未找到可用的浏览器应用，请手动访问：\n%1$s</string>
+
+    <string name="export_header_title">NSG 网络识别 · 导出脱敏样本</string>
+    <string name="export_subtitle">仅保存在用户选定的本地文件，绝不自动上传或申请额外存储权限。</string>
+    <string name="export_btn_save">选择位置保存</string>
+    <string name="export_btn_format_json">当前格式：结构化 JSON</string>
+    <string name="export_btn_format_text">当前格式：可读摘要</string>
+    <string name="export_status_ready">请确认上方脱敏预览内容后点击「选择位置保存」。</string>
+    <string name="export_status_no_data">未传入待导出的识别样本，请从 NSG 的「网络识别」详情页触发导出。</string>
+    <string name="export_status_cancelled">已取消文件保存。</string>
+    <string name="export_status_saved">已成功保存到所选位置。</string>
+    <string name="export_status_save_failed">保存失败：%1$s</string>
 </resources>

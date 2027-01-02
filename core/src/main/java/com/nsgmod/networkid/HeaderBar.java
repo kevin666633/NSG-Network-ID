@@ -57,18 +57,20 @@ final class HeaderBar {
 
     private static TextView create(Context ctx) {
         float density = ctx.getResources().getDisplayMetrics().density;
+        float fontScale = ctx.getResources().getConfiguration().fontScale;
         int horizontal = Math.round(10 * density);
         int vertical = Math.round(4 * density);
         TextView bar = new TextView(ctx);
         bar.setTag(TAG);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xE6161B22);
+        bg.setStroke(Math.max(1, Math.round(density)), 0x4058D1EB);
         bg.setCornerRadius(8f * density);
         bar.setBackground(bg);
         bar.setTextColor(0xFF58D1EB);
         bar.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         bar.setPadding(horizontal, vertical, horizontal, vertical);
-        bar.setMaxLines(2);
+        bar.setMaxLines(fontScale >= 1.3f ? 3 : 2);
         bar.setEllipsize(TextUtils.TruncateAt.END);
         bar.setVisibility(View.GONE);
         return bar;

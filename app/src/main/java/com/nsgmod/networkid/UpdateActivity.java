@@ -26,6 +26,8 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
+import com.nsgmod.networkid.UpdateChecker.UpgradeRejectReason;
+
 import java.io.File;
 import java.io.IOException;
 import java.security.MessageDigest;
@@ -100,14 +102,15 @@ public final class UpdateActivity extends Activity {
         root.setPadding(padH, padV, padH, dp(10));
 
         TextView title = new TextView(this);
-        title.setText("NSG 网络识别 · 检查更新");
+        title.setText(R.string.update_header_title);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(primaryTextColor);
         root.addView(title, MATCH, WRAP);
 
         TextView currentVer = new TextView(this);
-        currentVer.setText("当前版本：v" + BuildConfig.VERSION_NAME + "（" + BuildConfig.VERSION_CODE + "）");
+        currentVer.setText(getString(R.string.update_current_version,
+                BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE));
         currentVer.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         currentVer.setTextColor(secondaryTextColor);
         currentVer.setPadding(0, dp(4), 0, dp(10));
@@ -152,7 +155,7 @@ public final class UpdateActivity extends Activity {
         root.addView(notesScroll, scrollLp);
 
         hintView = new TextView(this);
-        hintView.setText("安装完成后请强行停止并重新打开 NSG 生效。");
+        hintView.setText(R.string.update_install_hint);
         hintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         hintView.setTextColor(secondaryTextColor);
         hintView.setPadding(0, dp(10), 0, 0);
@@ -179,7 +182,7 @@ public final class UpdateActivity extends Activity {
         buttons.addView(primaryBtn, WRAP, WRAP);
 
         closeBtn = new Button(this, null, android.R.attr.borderlessButtonStyle);
-        closeBtn.setText("关闭");
+        closeBtn.setText(R.string.update_btn_close);
         closeBtn.setTextColor(primaryTextColor);
         closeBtn.setAllCaps(false);
         closeBtn.setOnClickListener(v -> finish());
@@ -202,7 +205,7 @@ public final class UpdateActivity extends Activity {
         waitingInstallPermission = false;
         latestInfo = null;
 
-        statusView.setText("正在连接 GitHub Releases 检查更新…");
+        statusView.setText(R.string.update_status_checking);
         progressBar.setVisibility(View.GONE);
         progressText.setVisibility(View.GONE);
         notesScroll.setVisibility(View.GONE);
@@ -232,13 +235,15 @@ public final class UpdateActivity extends Activity {
 
     private void onCheckResult(UpdateChecker.ReleaseInfo info) {
         if (info == null) {
-            onCheckError("未找到可用的正式版本信息");
+            onCheckError(getString(R.string.update_error_no_release));
             return;
         }
         latestInfo = info;
         if (UpdateChecker.isNewer(info.version, BuildConfig.VERSION_NAME)) {
-            String sizeLabel = info.apkSize > 0 ? "（" + UpdateChecker.formatBytes(info.apkSize) + "）" : "";
-            statusView.setText("发现新版本：v" + info.version + sizeLabel);
+            String sizeLabel = info.apkSize > 0
+                    ? getString(R.string.update_found_size, UpdateChecker.formatBytes(info.apkSize))
+                    : "";
+            statusView.setText(getString(R.string.update_found_new_version, info.version, sizeLabel));
             if (info.notes != null && !info.notes.trim().isEmpty()) {
                 notesView.setText(info.notes.trim());
                 notesScroll.setVisibility(View.VISIBLE);
@@ -248,42 +253,42 @@ public final class UpdateActivity extends Activity {
             hintView.setVisibility(View.VISIBLE);
 
             if (info.apkUrl != null) {
-                primaryBtn.setText("下载并安装");
+                primaryBtn.setText(R.string.update_btn_download_install);
                 primaryBtn.setVisibility(View.VISIBLE);
                 primaryBtn.setOnClickListener(v -> startDownload());
             } else {
                 primaryBtn.setVisibility(View.GONE);
             }
-            secondaryBtn.setText("打开网页");
+            secondaryBtn.setText(R.string.update_btn_open_web);
             secondaryBtn.setVisibility(View.VISIBLE);
             secondaryBtn.setOnClickListener(v -> openBrowser(info.htmlUrl));
         } else {
             File stale = UpdateApkProvider.apkFile(this);
             if (stale.exists()) stale.delete();
-            statusView.setText("当前已是最新版本（v" + BuildConfig.VERSION_NAME + "）。");
+            statusView.setText(getString(R.string.update_status_latest, BuildConfig.VERSION_NAME));
             notesScroll.setVisibility(View.GONE);
             hintView.setVisibility(View.GONE);
 
-            primaryBtn.setText("重新检查");
+            primaryBtn.setText(R.string.update_btn_recheck);
             primaryBtn.setVisibility(View.VISIBLE);
             primaryBtn.setOnClickListener(v -> startCheck());
 
-            secondaryBtn.setText("打开 Releases");
+            secondaryBtn.setText(R.string.update_btn_open_releases);
             secondaryBtn.setVisibility(View.VISIBLE);
             secondaryBtn.setOnClickListener(v -> openBrowser(UpdateChecker.WEB_RELEASES_URL));
         }
     }
 
     private void onCheckError(String msg) {
-        statusView.setText("检查失败：" + msg);
+        statusView.setText(getString(R.string.update_status_check_failed, msg));
         notesScroll.setVisibility(View.GONE);
         hintView.setVisibility(View.GONE);
 
-        primaryBtn.setText("重试");
+        primaryBtn.setText(R.string.update_btn_retry);
         primaryBtn.setVisibility(View.VISIBLE);
         primaryBtn.setOnClickListener(v -> startCheck());
 
-        secondaryBtn.setText("打开 Releases");
+        secondaryBtn.setText(R.string.update_btn_open_releases);
         secondaryBtn.setVisibility(View.VISIBLE);
         secondaryBtn.setOnClickListener(v -> openBrowser(UpdateChecker.WEB_RELEASES_URL));
     }
@@ -299,14 +304,14 @@ public final class UpdateActivity extends Activity {
         verifiedApkReady = false;
 
         File dest = UpdateApkProvider.apkFile(this);
-        statusView.setText("正在下载 v" + info.version + " 安装包…");
+        statusView.setText(getString(R.string.update_status_downloading, info.version));
         progressBar.setIndeterminate(true);
         progressBar.setProgress(0);
         progressBar.setVisibility(View.VISIBLE);
-        progressText.setText("准备下载…");
+        progressText.setText(R.string.update_progress_preparing);
         progressText.setVisibility(View.VISIBLE);
 
-        primaryBtn.setText("取消");
+        primaryBtn.setText(R.string.update_btn_cancel);
         primaryBtn.setVisibility(View.VISIBLE);
         primaryBtn.setOnClickListener(v -> {
             cancelFlag.set(true);
@@ -325,11 +330,14 @@ public final class UpdateActivity extends Activity {
                                 int pct = (int) Math.min(1000L, (done * 1000L) / total);
                                 progressBar.setIndeterminate(false);
                                 progressBar.setProgress(pct);
-                                progressText.setText(UpdateChecker.formatBytes(done) + " / "
-                                        + UpdateChecker.formatBytes(total) + "（" + (pct / 10) + "%）");
+                                progressText.setText(getString(R.string.update_progress_ratio,
+                                        UpdateChecker.formatBytes(done),
+                                        UpdateChecker.formatBytes(total),
+                                        pct / 10));
                             } else {
                                 progressBar.setIndeterminate(true);
-                                progressText.setText("已下载 " + UpdateChecker.formatBytes(done));
+                                progressText.setText(getString(R.string.update_progress_bytes,
+                                        UpdateChecker.formatBytes(done)));
                             }
                         }),
                         cancelFlag::get);
@@ -345,8 +353,8 @@ public final class UpdateActivity extends Activity {
                     verifiedApkReady = true;
                     progressBar.setVisibility(View.GONE);
                     progressText.setVisibility(View.GONE);
-                    statusView.setText("下载并校验完成（签名与完整性校验通过）。");
-                    primaryBtn.setText("立即安装");
+                    statusView.setText(R.string.update_status_verified);
+                    primaryBtn.setText(R.string.update_btn_install_now);
                     primaryBtn.setOnClickListener(v -> launchInstaller());
                     launchInstaller();
                 });
@@ -358,8 +366,8 @@ public final class UpdateActivity extends Activity {
                     if (gen != generation.get() || isFinishing() || isDestroyed()) return;
                     progressBar.setVisibility(View.GONE);
                     progressText.setVisibility(View.GONE);
-                    statusView.setText("下载失败：" + msg);
-                    primaryBtn.setText("重试下载");
+                    statusView.setText(getString(R.string.update_status_download_failed, msg));
+                    primaryBtn.setText(R.string.update_btn_retry_download);
                     primaryBtn.setOnClickListener(v -> startDownload());
                 });
             }
@@ -374,25 +382,30 @@ public final class UpdateActivity extends Activity {
         PackageManager pm = getPackageManager();
         PackageInfo archive = getArchiveInfo(pm, file.getAbsolutePath());
         if (archive == null) throw new IOException("无法解析下载的安装包");
-        if (!getPackageName().equals(archive.packageName)) {
-            file.delete();
-            throw new IOException("安装包包名不匹配，已删除");
-        }
         PackageInfo installed;
         try {
             installed = getInstalledInfo(pm);
         } catch (PackageManager.NameNotFoundException e) {
             throw new IOException("无法读取当前安装信息", e);
         }
-        if (versionCodeOf(archive) <= versionCodeOf(installed)) {
-            file.delete();
-            throw new IOException("安装包版本号未高于当前版本，已删除");
-        }
         Set<String> installedSigners = signerHashes(installed);
         Set<String> archiveSigners = signerHashes(archive);
-        if (installedSigners.isEmpty() || !installedSigners.equals(archiveSigners)) {
+        UpgradeRejectReason reason = UpdateChecker.verifyUpgradeMeta(
+                getPackageName(), archive.packageName,
+                versionCodeOf(installed), versionCodeOf(archive),
+                installedSigners, archiveSigners);
+        if (reason != UpgradeRejectReason.OK) {
             file.delete();
-            throw new IOException("安装包签名与当前版本不一致，已删除");
+            switch (reason) {
+                case PACKAGE_MISMATCH:
+                    throw new IOException("安装包包名不匹配，已删除");
+                case VERSION_NOT_HIGHER:
+                    throw new IOException("安装包版本号未高于当前版本，已删除");
+                case SIGNATURE_MISSING:
+                case SIGNATURE_MISMATCH:
+                default:
+                    throw new IOException("安装包签名与当前版本不一致，已删除");
+            }
         }
     }
 
@@ -456,21 +469,21 @@ public final class UpdateActivity extends Activity {
     private void launchInstaller() {
         File file = UpdateApkProvider.apkFile(this);
         if (!file.isFile()) {
-            statusView.setText("安装包缓存已失效，请重新下载。");
-            primaryBtn.setText("重新下载");
+            statusView.setText(R.string.update_status_cache_expired);
+            primaryBtn.setText(R.string.update_btn_retry_download);
             primaryBtn.setOnClickListener(v -> startDownload());
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
             waitingInstallPermission = true;
-            statusView.setText("请先在系统设置中允许「NSG 网络识别」安装未知应用，返回后将自动继续安装。");
+            statusView.setText(R.string.update_status_need_unknown_sources);
             Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     Uri.parse("package:" + getPackageName()));
             try {
                 startActivity(perm);
             } catch (ActivityNotFoundException | SecurityException e) {
                 waitingInstallPermission = false;
-                statusView.setText("无法打开安装权限设置，请手动前往系统设置开启，或点击「打开网页」下载安装。");
+                statusView.setText(R.string.update_status_open_settings_failed);
             }
             return;
         }
@@ -480,7 +493,8 @@ public final class UpdateActivity extends Activity {
         try {
             startActivity(install);
         } catch (ActivityNotFoundException | SecurityException e) {
-            statusView.setText("无法拉起系统安装器：" + e.getMessage());
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            statusView.setText(getString(R.string.update_status_installer_failed, msg));
         }
     }
 
@@ -489,7 +503,7 @@ public final class UpdateActivity extends Activity {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
         } catch (ActivityNotFoundException e) {
-            statusView.setText("未找到可用的浏览器应用，请手动访问：\n" + url);
+            statusView.setText(getString(R.string.update_status_no_browser, url));
         }
     }
 

@@ -2,17 +2,30 @@ package com.nsgmod.networkid;
 
 import com.nsgmod.networkid.NetworkIdEngine.CellContext;
 import com.nsgmod.networkid.NetworkIdEngine.ResultSnapshot;
+import com.nsgmod.networkid.SignalingModels.CompletenessState;
+import com.nsgmod.networkid.SignalingModels.Direction;
 import com.nsgmod.networkid.SignalingParser.ParsedSignaling;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
-/** State for one source and module. All calls run on a single worker. */
+/**
+ * State for one source and module. Unifies background scanning, pause/resume interval
+ * persistence, retry tracking, manual detail ingestion, and truncation checking.
+ */
 final class NetworkScanner {
+    static final int NSG_PREVIEW_LINE_CAP = 20;
+    private static final int BATCH_STEP_LIMIT = 400;
+    private static final int INCREMENTAL_HEAD_LIMIT = 120;
+    private static final int MAX_RETRY_KEYS = 64;
+    private static final int MAX_TOTAL_DEEP_STEPS = 2000;
+
     private final HostBindings host;
     private final NetworkIdEngine engine = new NetworkIdEngine();
     private final Map<Long, Integer> attempts = new LinkedHashMap<Long, Integer>(512, 0.75f, true) {
@@ -20,6 +33,7 @@ final class NetworkScanner {
             return size() > 2048;
         }
     };
+    private final LinkedHashSet<Long> retryKeys = new LinkedHashSet<>();
 
     private CellContext cell;
     private String rat = "";
@@ -27,9 +41,18 @@ final class NetworkScanner {
     private long changedAt;
     private boolean pendingDeep;
     private long minScanKey;
+    private long lastCursor = -1L;
+    private long maxInspectedKey = -1L;
+    private long pendingResumeFromKey = -1L;
+    private long pendingStopAtKey = -1L;
+    private int deepStepsAccumulated;
 
     NetworkScanner(HostBindings host) {
         this.host = host;
+    }
+
+    NetworkIdEngine engine() {
+        return engine;
     }
 
     ResultSnapshot result() {
@@ -44,20 +67,35 @@ final class NetworkScanner {
         return cell;
     }
 
+    void setSessionMeta(String sourceLabel, long ttlMs, NetworkIdEngine.Clock clock) {
+        engine.setSessionMeta(sourceLabel, ttlMs, clock);
+    }
+
     void setMinScanKey(long minKey) {
         this.minScanKey = Math.max(0L, minKey);
     }
 
     void resetForFlight(long minKey) {
         engine.clear();
-        attempts.clear();
-        pendingDeep = true;
-        lastScan = -1;
+        resetScanState();
         this.minScanKey = Math.max(0L, minKey);
     }
 
+    private void resetScanState() {
+        attempts.clear();
+        retryKeys.clear();
+        pendingDeep = true;
+        lastScan = -1;
+        maxInspectedKey = -1L;
+        pendingResumeFromKey = -1L;
+        pendingStopAtKey = -1L;
+        deepStepsAccumulated = 0;
+    }
+
     boolean incomplete() {
+        if (pendingResumeFromKey >= 0 || !retryKeys.isEmpty()) return true;
         ResultSnapshot snap = result();
+        if (snap.completenessState == CompletenessState.TRUNCATED) return true;
         if (snap.shared == null) return true;
         if (NetworkIdEngine.isLteMode(rat)) return snap.lteVendor == null;
         if (!snap.hasSufficientNrSignaling(rat)) return true;
@@ -66,6 +104,13 @@ final class NetworkScanner {
     }
 
     boolean update(CellReader reader, String hint, long now) {
+        if (lastCursor >= 0 && reader.cursor >= 0 && reader.cursor < lastCursor) {
+            // 1.3.0: replay rewind must clear future-key engine state, not just scan progress.
+            engine.clear();
+            resetScanState();
+        }
+        lastCursor = reader.cursor;
+
         String mode = reader.rat(hint);
         CellContext next = reader.header(mode);
         boolean changed = !mode.equals(rat) || !sameCell(cell, next);
@@ -74,12 +119,13 @@ final class NetworkScanner {
                 if (Objects.equals(next.lteEarfcn, cell.lteEarfcn)
                         && Objects.equals(next.ltePci, cell.ltePci)
                         && cell.lteEci != null && next.lteEci != null && !cell.lteEci.equals(next.lteEci)) {
-                    engine.invalidateLteCell(cell.lteEarfcn, cell.ltePci);
+                    // 1.3.0: keep the old station's evidence; open a new station period instead of wiping.
+                    engine.markLteSiteSwitch(next.lteEarfcn, next.ltePci, next.lteEci, reader.cursor);
                 }
                 if (Objects.equals(next.nrArfcn, cell.nrArfcn) && Objects.equals(next.nrPci, cell.nrPci)
                         && cell.headerCellId != null && next.headerCellId != null
                         && !cell.headerCellId.equals(next.headerCellId)) {
-                    engine.invalidateNrCell(cell.nrArfcn, cell.nrPci);
+                    engine.markNrSiteSwitch(next.nrArfcn, next.nrPci, next.headerCellId, reader.cursor);
                 }
             }
             changedAt = now;
@@ -95,6 +141,7 @@ final class NetworkScanner {
     }
 
     boolean due(long now) {
+        if (pendingResumeFromKey >= 0 || pendingDeep) return true;
         boolean settling = isSettling(now) && incomplete();
         return lastScan < 0 || now - lastScan >= (settling ? 350 : 1200);
     }
@@ -115,11 +162,13 @@ final class NetworkScanner {
         final long msgKey;
         final String title;
         final String detail;
+        final int requestedMaxLines;
 
-        DecodedPacket(long msgKey, String title, String detail) {
+        DecodedPacket(long msgKey, String title, String detail, int requestedMaxLines) {
             this.msgKey = msgKey;
             this.title = title;
             this.detail = detail;
+            this.requestedMaxLines = requestedMaxLines;
         }
     }
 
@@ -135,86 +184,249 @@ final class NetworkScanner {
     boolean scan(CellReader reader, long now, boolean deep, Active active, Active paused)
             throws ReflectiveOperationException {
         lastScan = now;
-        // Use the same cursor for live data and replay. A seek must never read future messages.
-        Object it = reader.messages(reader.cursor);
-        if (it == null) {
+        Object headIt = reader.messages(reader.cursor);
+        if (headIt == null) {
             pendingDeep = false;
+            pendingResumeFromKey = -1L;
             return true;
         }
+
         boolean wantDeep = deep || pendingDeep || attempts.isEmpty() || isSettling(now);
-        int limit = wantDeep ? 400 : 120;
-        int seen = 0;
+        int stepBudget = wantDeep ? BATCH_STEP_LIMIT : INCREMENTAL_HEAD_LIMIT;
+        int stepsUsed = 0;
         boolean interrupted = false;
         List<DecodedPacket> batch = new ArrayList<>();
-        for (int step = 0; step < limit && !(boolean) host.end.invoke(it); step++) {
+
+        long batchTopKey = -1L;
+        long previousMax = maxInspectedKey;
+
+        // Phase 1: Always inspect newly arrived head messages above previousMax first
+        boolean headReachedPrevious = false;
+        long headGapResume = -1L;
+        for (; stepsUsed < stepBudget && !(boolean) host.end.invoke(headIt); ) {
             if (!active.check()) return true;
             if (paused.check()) {
                 interrupted = true;
+                long pausedKey = (long) host.key.invoke(headIt);
+                if (previousMax < 0 || pausedKey > previousMax) {
+                    headGapResume = pausedKey;
+                }
                 break;
             }
-            long key = (long) host.key.invoke(it);
+            long key = (long) host.key.invoke(headIt);
             if (minScanKey > 0 && key <= minScanKey) {
+                pendingResumeFromKey = -1L;
+                pendingStopAtKey = -1L;
+                headReachedPrevious = true;
                 break;
             }
-            Integer tries = attempts.get(key);
-            if (tries != null && tries >= 2) {
-                if (++seen >= 15) break;
-            } else if (key >= 0 && key <= reader.cursor) {
-                seen = 0;
-                Object raw = host.value.invoke(it);
-                String title = raw == null ? "" : raw.toString().trim();
-                if (!isRelevantMessageTitle(title)) {
-                    attempts.put(key, 2);
-                } else {
-                    String detail = host.printDetail(reader.data, key, 0);
-                    if (isValidDecodedDetail(detail)) {
-                        batch.add(new DecodedPacket(key, title, detail));
-                        attempts.put(key, 2);
-                    } else {
-                        attempts.put(key, tries == null ? 1 : 2);
+            if (previousMax >= 0 && key <= previousMax) {
+                // Already inspected down from previousMax in an earlier pass; jump to resume tail
+                headReachedPrevious = true;
+                break;
+            }
+            if (batchTopKey < 0) batchTopKey = key;
+            stepsUsed++;
+            if (key >= 0 && key <= reader.cursor) {
+                inspectOneMessage(reader, headIt, key, batch);
+            }
+            host.prev.invoke(headIt);
+            if (!(boolean) host.end.invoke(headIt)) {
+                long nextKey = (long) host.key.invoke(headIt);
+                if (previousMax >= 0 && nextKey <= previousMax) {
+                    headReachedPrevious = true;
+                    break;
+                }
+                headGapResume = nextKey;
+            } else {
+                headGapResume = -1L;
+                headReachedPrevious = true;
+            }
+        }
+        if (batchTopKey >= 0 && batchTopKey > maxInspectedKey) {
+            maxInspectedKey = batchTopKey;
+        }
+        if (previousMax < 0) {
+            if (!interrupted && (boolean) host.end.invoke(headIt)) {
+                pendingResumeFromKey = -1L;
+                pendingStopAtKey = -1L;
+            } else if (headGapResume >= 0) {
+                pendingResumeFromKey = headGapResume;
+                pendingStopAtKey = -1L;
+            }
+        } else if (!headReachedPrevious && headGapResume > previousMax) {
+            // 1.3.0: fast-forward or pause over >stepBudget new messages must resume the gap!
+            pendingResumeFromKey = headGapResume;
+            pendingStopAtKey = previousMax;
+            deepStepsAccumulated = 0;
+        }
+
+        // Phase 2: Continue interrupted or >400-step deep historical range without re-walking skipped blocks
+        boolean moreDeepWork = false;
+        if (!interrupted && pendingResumeFromKey >= 0
+                && (minScanKey <= 0 || pendingResumeFromKey > minScanKey)
+                && deepStepsAccumulated < MAX_TOTAL_DEEP_STEPS) {
+            if (stepsUsed < stepBudget) {
+                Object tailIt = reader.messages(pendingResumeFromKey);
+                int tailSeen = 0;
+                while (tailIt != null && stepsUsed < stepBudget && !(boolean) host.end.invoke(tailIt)
+                        && deepStepsAccumulated < MAX_TOTAL_DEEP_STEPS) {
+                    if (!active.check()) return true;
+                    if (paused.check()) {
+                        interrupted = true;
+                        pendingResumeFromKey = (long) host.key.invoke(tailIt);
+                        break;
                     }
+                    long key = (long) host.key.invoke(tailIt);
+                    if ((minScanKey > 0 && key <= minScanKey)
+                            || (pendingStopAtKey >= 0 && key <= pendingStopAtKey)) {
+                        pendingResumeFromKey = -1L;
+                        pendingStopAtKey = -1L;
+                        break;
+                    }
+                    stepsUsed++;
+                    deepStepsAccumulated++;
+                    Integer tries = attempts.get(key);
+                    if (tries != null && tries >= 2) {
+                        if (++tailSeen >= 30) {
+                            pendingResumeFromKey = -1L;
+                            break;
+                        }
+                    } else if (key >= 0 && key <= reader.cursor) {
+                        tailSeen = 0;
+                        inspectOneMessage(reader, tailIt, key, batch);
+                    }
+                    host.prev.invoke(tailIt);
+                    if ((boolean) host.end.invoke(tailIt)) {
+                        pendingResumeFromKey = -1L;
+                        break;
+                    }
+                    pendingResumeFromKey = (long) host.key.invoke(tailIt);
+                }
+                if (!interrupted && pendingResumeFromKey >= 0
+                        && (minScanKey <= 0 || pendingResumeFromKey > minScanKey)
+                        && deepStepsAccumulated < MAX_TOTAL_DEEP_STEPS) {
+                    moreDeepWork = true;
+                } else if (!interrupted && deepStepsAccumulated >= MAX_TOTAL_DEEP_STEPS) {
+                    pendingResumeFromKey = -1L;
+                }
+            } else {
+                moreDeepWork = true;
+            }
+        }
+
+        // Phase 3: Retry bounded failed-decode keys when idle and not interrupted
+        if (!interrupted && !retryKeys.isEmpty() && stepsUsed < stepBudget) {
+            Iterator<Long> it = retryKeys.iterator();
+            while (it.hasNext() && stepsUsed < stepBudget && active.check()) {
+                if (paused.check()) {
+                    interrupted = true;
+                    break;
+                }
+                long rKey = it.next();
+                if (minScanKey > 0 && rKey <= minScanKey || rKey > reader.cursor) {
+                    it.remove();
+                    continue;
+                }
+                Integer tries = attempts.get(rKey);
+                if (tries != null && tries >= 2) {
+                    it.remove();
+                    continue;
+                }
+                Object msgIt = reader.messages(rKey);
+                it.remove();
+                stepsUsed++;
+                if (msgIt != null && (long) host.key.invoke(msgIt) == rKey) {
+                    inspectOneMessage(reader, msgIt, rKey, batch);
                 }
             }
-            host.prev.invoke(it);
         }
 
-        // Process older packets first so a later handover or SIB1 takes precedence.
+        // Process older packets first so newer handover / SIB1 / release takes precedence
         for (int i = batch.size() - 1; i >= 0 && active.check(); i--) {
             DecodedPacket packet = batch.get(i);
-            ingest(reader, packet.msgKey, packet.title, packet.detail);
+            ingest(reader, packet.msgKey, packet.title, packet.detail, packet.requestedMaxLines);
         }
-        if (interrupted) {
-            lastScan = -1;
-            pendingDeep = wantDeep;
-        } else {
-            pendingDeep = false;
-        }
-        return !interrupted;
-    }
 
-    boolean acceptDetail(CellReader reader, long key, String body) throws ReflectiveOperationException {
-        if (key < 0 || key > reader.cursor || (minScanKey > 0 && key <= minScanKey)
-                || !isValidDecodedDetail(body)) return false;
-        Object it = reader.messages(key);
-        // Only accept a message on the displayed SIM. reverse(key) can return an older one.
-        if (it == null || (long) host.key.invoke(it) != key) return false;
-        Object raw = host.value.invoke(it);
-        if (!ingest(reader, key, raw == null ? "" : raw.toString(), body)) return false;
-        attempts.put(key, 2);
+        if (interrupted || moreDeepWork) {
+            lastScan = -1;
+            pendingDeep = true;
+            return !interrupted;
+        }
+        pendingDeep = false;
         return true;
     }
 
-    static final int NSG_PREVIEW_LINE_CAP = 20;
+    private void inspectOneMessage(CellReader reader, Object it, long key, List<DecodedPacket> batch)
+            throws ReflectiveOperationException {
+        Integer tries = attempts.get(key);
+        if (tries != null && tries >= 2) return;
+
+        Object raw = host.value.invoke(it);
+        String title = raw == null ? "" : raw.toString().trim();
+        if (!isRelevantMessageTitle(title)) {
+            attempts.put(key, 2);
+            retryKeys.remove(key);
+            return;
+        }
+        String detail = host.printDetail(reader.data, key, 0);
+        if (isValidDecodedDetail(detail)) {
+            batch.add(new DecodedPacket(key, title, detail, 0));
+            attempts.put(key, 2);
+            retryKeys.remove(key);
+        } else {
+            int nextTry = tries == null ? 1 : 2;
+            attempts.put(key, nextTry);
+            if (nextTry < 2) enqueueRetry(key);
+            else retryKeys.remove(key);
+        }
+    }
+
+    private void enqueueRetry(long key) {
+        if (retryKeys.size() >= MAX_RETRY_KEYS) {
+            Iterator<Long> first = retryKeys.iterator();
+            if (first.hasNext()) {
+                first.next();
+                first.remove();
+            }
+        }
+        retryKeys.add(key);
+    }
+
+    boolean acceptDetail(CellReader reader, long key, String body) throws ReflectiveOperationException {
+        return acceptDetail(reader, key, body, 0);
+    }
+
+    boolean acceptDetail(CellReader reader, long key, String body, int requestedMaxLines)
+            throws ReflectiveOperationException {
+        if (key < 0 || key > reader.cursor || (minScanKey > 0 && key <= minScanKey)
+                || !isValidDecodedDetail(body)) return false;
+        Object it = reader.messages(key);
+        if (it == null || (long) host.key.invoke(it) != key) return false;
+        Object raw = host.value.invoke(it);
+        String title = raw == null ? "" : raw.toString().trim();
+        if (!isRelevantMessageTitle(title)) {
+            return false;
+        }
+        if (!ingest(reader, key, title, body, requestedMaxLines)) return false;
+        if (requestedMaxLines <= 0) {
+            attempts.put(key, 2);
+            retryKeys.remove(key);
+        }
+        return true;
+    }
 
     static boolean isNsgLineCapped(String detail) {
         if (detail == null || !detail.endsWith("\n")) return false;
+        return countNewlines(detail) == NSG_PREVIEW_LINE_CAP;
+    }
+
+    private static int countNewlines(String s) {
         int lines = 0;
-        for (int i = 0; i < detail.length(); i++) {
-            if (detail.charAt(i) == '\n' && ++lines > NSG_PREVIEW_LINE_CAP) {
-                return false;
-            }
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '\n') lines++;
         }
-        return lines == NSG_PREVIEW_LINE_CAP;
+        return lines;
     }
 
     static boolean isNsgOtaStructurallyTruncated(String body, ParsedSignaling parsed) {
@@ -246,9 +458,34 @@ final class NetworkScanner {
         return false;
     }
 
-    private boolean ingest(CellReader reader, long key, String title, String body) {
+    static boolean isTruncatedDetail(String body, ParsedSignaling parsed, int requestedMaxLines) {
+        if (parsed == null) return true;
+        if (parsed.isTruncated || isNsgOtaStructurallyTruncated(body, parsed)) {
+            return true;
+        }
+        if (requestedMaxLines > 0 && countNewlines(body) == requestedMaxLines) {
+            return true;
+        }
+        // On full decode (requestedMaxLines <= 0), do NOT blindly reject a complete 20-line packet;
+        // only reject 20-line capped dumps that lack structural completion (e.g. trial-mode preview truncation).
+        if (isNsgLineCapped(body)) {
+            if (parsed.isNrRrcSetup && !body.contains("spCellConfig") && !body.contains("pucch-PowerControl")
+                    && !body.contains("pucch-Config") && !body.contains("rlf-TimersAndConstants")) {
+                return true;
+            }
+            if (!parsed.hasAnySignal()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean ingest(CellReader reader, long key, String title, String body, int requestedMaxLines) {
         ParsedSignaling parsed = SignalingParser.parse(title, body);
-        if (!parsed.isTruncated && (isNsgLineCapped(body) || isNsgOtaStructurallyTruncated(body, parsed))) {
+        if (parsed.direction == Direction.UPLINK) {
+            return false;
+        }
+        if (isTruncatedDetail(body, parsed, requestedMaxLines)) {
             parsed = SignalingParser.truncatedOf(parsed);
         }
         if (parsed.isTruncated) {
@@ -265,7 +502,7 @@ final class NetworkScanner {
                 && (s.indexOf('\n') >= 0 || s.indexOf(':') >= 0 || s.indexOf('{') >= 0);
     }
 
-    private static boolean isRelevantMessageTitle(String title) {
+    static boolean isRelevantMessageTitle(String title) {
         if (title == null || title.isEmpty()) return true;
         String lower = title.toLowerCase(Locale.ROOT);
         if (lower.contains("measurement")

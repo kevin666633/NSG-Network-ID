@@ -1,7 +1,23 @@
 package com.nsgmod.networkid;
 
+import com.nsgmod.networkid.SignalingModels.BetaOffsetGroup;
+import com.nsgmod.networkid.SignalingModels.BwpPdschConfig;
+import com.nsgmod.networkid.SignalingModels.BwpPucchConfig;
+import com.nsgmod.networkid.SignalingModels.BwpPuschConfig;
+import com.nsgmod.networkid.SignalingModels.CellGroupType;
+import com.nsgmod.networkid.SignalingModels.Direction;
+import com.nsgmod.networkid.SignalingModels.MacConfigSlice;
+import com.nsgmod.networkid.SignalingModels.NzpCsiRsEntry;
+import com.nsgmod.networkid.SignalingModels.RedCapInfo;
+import com.nsgmod.networkid.SignalingModels.SCellDelta;
+import com.nsgmod.networkid.SignalingModels.SrsResourceEntry;
+import com.nsgmod.networkid.SignalingModels.TddInfo;
+
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.regex.Matcher;
@@ -10,10 +26,10 @@ import java.util.regex.Pattern;
 /**
  * Pure-Java parser for decoded LTE/NR RRC signaling messages in NSG.
  *
- * <p>Extracts only the parameters required to produce domestic network identification
- * results (vendor, 5G features, TDD slot patterns, SSB beam count, DSS, 1024QAM, HSR).
- * Intentionally excludes ZTE/Huawei shared {@code srs-SwitchingTimeRequest} and
- * {@code uplinkTxSwitchRequest-r16} capability inquiries.
+ * <p>Validates PCI and frequency ranges independently, enforces DL/UL PDU direction filtering,
+ * preserves CellGroup / BWP / SCell scopes, extracts explicit release states and 7-slot
+ * BetaOffsets, and excludes shared srs-SwitchingTimeRequest and uplinkTxSwitchRequest-r16
+ * inquiries from vendor fingerprints.
  */
 public final class SignalingParser {
 
@@ -38,11 +54,16 @@ public final class SignalingParser {
 
     public static final class ParsedSignaling {
         public MessageKind kind = MessageKind.UNKNOWN;
+        public Direction direction = Direction.UNKNOWN;
+        public String msgTypeLabel = "未知";
         public boolean isTruncated;
 
         // Packet header metadata (NSG OTA packet headers)
         public boolean isNrPacket;
         public boolean isLtePacket;
+        public Integer rawPacketPci;
+        public boolean packetPciInvalid;
+        public Integer rawPacketFrequency;
         public Integer packetPci;
         public Integer packetFrequency;
         public String packetPlmn;
@@ -53,8 +74,11 @@ public final class SignalingParser {
         /** Target NR cell PCI/SSB-ARFCN from RRCReconfiguration spCellConfigCommon (HO / SCG change). */
         public Integer targetNrPci;
         public Integer targetNrArfcn;
+        /** Low-confidence PUSCH/PUCCH hoppingId candidate (never treated directly as physical PCI). */
+        public Integer hoppingIdCandidate;
+        public boolean isStandaloneLteUeCapEnquiry;
         /** PLMNs in order of appearance in SIB1 plmn-IdentityInfoList / plmn-IdentityList (e.g. "46000"). */
-        public final java.util.List<String> sib1Plmns = new java.util.ArrayList<>();
+        public final List<String> sib1Plmns = new ArrayList<>();
 
         // LTE SIB2
         public int[] lteDeltaFPucch; // length 5: Format1, Format1b, Format2, Format2a, Format2b
@@ -63,10 +87,14 @@ public final class SignalingParser {
 
         // NR SIB1 / spCellConfigCommon vendor & configuration clues
         public boolean isNrSib1;
+    /** 1.3.0: top-level, non-truncated SIB1 carrying both cellAccessRelatedInfo and servingCellConfigCommon. */
+    public boolean sib1Complete;
         public Integer p0Nominal;
         public Integer p0NominalWithGrant;
         public Integer msg1FrequencyStart;
         public boolean hasSib1Sul;
+        /** 1.3.0: actual SUL band broadcast inside SIB1 supplementaryUplink (never from UECapabilityEnquiry). */
+        public Integer sib1SulBand;
         public boolean hasRanac;
         public boolean imsEmergencySupport;
         public boolean useFullResumeId;
@@ -82,15 +110,27 @@ public final class SignalingParser {
         public boolean hasOmitEnDc;
         public boolean hasRrcSegAllowed;
 
-        // NR RRC Setup / Reconfig PUCCH clues
+        // NR RRC Setup / Resume / Reconfig flags & legacy aggregate fields (computed from scoped configs)
         public boolean isNrRrcSetup;
         public boolean isNrRrcResume;
         public boolean isNrRrcReconfig;
         public Integer[] nrPucchDeltaF; // length 5: f0..f4 (nullable elements)
         public boolean hasAnyNrPucchDeltaF;
         public boolean rrcSetupMissingPucchPowerControl;
+        public boolean rrcSetupHasDirectRlfTimers;
+        public Integer scgSpCellServCellIndex;
+        public boolean scgReleased;
 
-        // NR dedicated Ericsson clues (RRCSetup / RRCResume / RRCReconfiguration, SpCell scope only)
+        // Scoped CellGroup / BWP / SCell / Resource configurations (new 1.3.0)
+        public final List<BwpPucchConfig> bwpPucchConfigs = new ArrayList<>();
+        public final List<BwpPuschConfig> bwpPuschConfigs = new ArrayList<>();
+        public final List<BwpPdschConfig> bwpPdschConfigs = new ArrayList<>();
+        public final List<SrsResourceEntry> srsResources = new ArrayList<>();
+        public final List<NzpCsiRsEntry> nzpCsiRsEntries = new ArrayList<>();
+        public final List<MacConfigSlice> macConfigs = new ArrayList<>();
+        public final List<SCellDelta> scellDeltas = new ArrayList<>();
+
+        // NR dedicated clues (legacy aggregates, strictly populated from SpCell/CellGroup scope)
         public final Set<Integer> pdcchDmrsScramblingIds = new HashSet<>();
         public boolean hasPuschAlpha1;
         public boolean hasPuschPartialAlpha;
@@ -108,17 +148,22 @@ public final class SignalingParser {
         public boolean hasCsiNonAperiodic;
         public boolean hasEricssonAperiodicCsi;
 
-        // Other 5G features
+        // Other 5G features & rich capabilities
         public HsrStatus hsrStatus = HsrStatus.NONE;
         public boolean hsrUnrestricted;
+        public String hsrEvidenceDetail;
         public String tddSlotPattern;
         public String tddSlotDetail;
+        public TddInfo tddInfo;
         /** True when a complete servingCellConfigCommon / spCellConfigCommon omits TDD config (FDD cell). */
         public boolean explicitFdd;
         public String redCapStatus;
+        public RedCapInfo redCapInfo;
         public Integer ssbBeamCount;
         public boolean nrFreqShift7p5;
         public boolean nrLteCrsRateMatch;
+        public boolean primaryLteCrsSetup;
+        public boolean primaryLteCrsRelease;
         public boolean dl1024Qam;
 
         public boolean hasAnySignal() {
@@ -126,6 +171,7 @@ public final class SignalingParser {
                     || !sib1Plmns.isEmpty()
                     || packetCellId != null
                     || targetNrPci != null
+                    || hoppingIdCandidate != null
                     || lteVendor != null
                     || lteMbsfnPresent
                     || isNrSib1
@@ -146,6 +192,16 @@ public final class SignalingParser {
                     || isNrRrcReconfig
                     || hasAnyNrPucchDeltaF
                     || rrcSetupMissingPucchPowerControl
+                    || rrcSetupHasDirectRlfTimers
+                    || scgSpCellServCellIndex != null
+                    || scgReleased
+                    || !bwpPucchConfigs.isEmpty()
+                    || !bwpPuschConfigs.isEmpty()
+                    || !bwpPdschConfigs.isEmpty()
+                    || !srsResources.isEmpty()
+                    || !nzpCsiRsEntries.isEmpty()
+                    || !macConfigs.isEmpty()
+                    || !scellDeltas.isEmpty()
                     || !pdcchDmrsScramblingIds.isEmpty()
                     || hasPuschAlpha1
                     || hasPuschPartialAlpha
@@ -170,6 +226,8 @@ public final class SignalingParser {
                     || ssbBeamCount != null
                     || nrFreqShift7p5
                     || nrLteCrsRateMatch
+                    || primaryLteCrsSetup
+                    || primaryLteCrsRelease
                     || dl1024Qam;
         }
     }
@@ -208,14 +266,30 @@ public final class SignalingParser {
     }
 
     // Packet header & PLMN extraction patterns
-    private static final Pattern P_PACKET_PCI  = Pattern.compile("(?im)^\\s*Physical Cell Id\\s*[:=]\\s*(\\d+)");
-    private static final Pattern P_PACKET_FREQ = Pattern.compile("(?im)^\\s*Frequency\\s*[:=]\\s*(\\d+)");
+    private static final Pattern P_PACKET_PCI  = Pattern.compile("(?im)^\\s*Physical Cell Id\\s*[:=]\\s*(-?\\d+)");
+    private static final Pattern P_PACKET_FREQ = Pattern.compile("(?im)^\\s*Frequency\\s*[:=]\\s*(-?\\d+)");
     private static final Pattern P_PACKET_GCI  = Pattern.compile("(?im)^\\s*NR Global Cell Identity\\s*[:=]\\s*(0x[0-9a-f]+|\\d+)");
     private static final Pattern P_CELL_ID_IE  = Pattern.compile("(?i)\\bcellIdentity\\b\\s*(?:[:=]\\s*|\\s+)([^\r\n,}\\]]+)");
-    private static final Pattern P_ASN_PHYS_CELL_ID = Pattern.compile("(?i)\\bphysCellId\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
-    private static final Pattern P_ASN_ABS_FREQ_SSB = Pattern.compile("(?i)\\babsoluteFrequencySSB\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_ASN_PHYS_CELL_ID = Pattern.compile("(?i)\\bphysCellId\\b\\s*(?:[:=]\\s*|\\s+)(-?\\d+)");
+    private static final Pattern P_ASN_ABS_FREQ_SSB = Pattern.compile("(?i)\\babsoluteFrequencySSB\\b\\s*(?:[:=]\\s*|\\s+)(-?\\d+)");
 
-    // LTE deltaFList-PUCCH patterns (handle "deltaF0 (1)", ": deltaF-2", "= 1", etc.)
+    // Direction & exact PDU boundary patterns
+    private static final Pattern P_PDU_UL = Pattern.compile("(?im)(?:^|\\b)Pdu Number\\s*[:=]\\s*UL_(?:DCCH|CCCH)\\b|\\bul-(?:dcch|ccch)\\s*->");
+    private static final Pattern P_PDU_DL = Pattern.compile("(?im)(?:^|\\b)Pdu Number\\s*[:=]\\s*(?:BCCH_DL_SCH|DL_(?:DCCH|CCCH)|PCCH|BCCH_BCH)\\b|\\b(?:bcch-dl-sch|dl-dcch|dl-ccch)\\s*->");
+    private static final Pattern P_UL_MSG_BODY = Pattern.compile(
+            "(?i)\\b(?:rrc(?:Connection)?ReconfigurationComplete|rrc(?:Connection)?SetupComplete|rrc(?:Connection)?ResumeComplete"
+                    + "|rrc(?:Connection)?SetupRequest|rrc(?:Connection)?ResumeRequest|rrc(?:Connection)?ReestablishmentRequest|rrc(?:Connection)?Request"
+                    + "|ueCapabilityInformation|measurementReport|ulInformationTransfer|securityModeComplete|counterCheckResponse)\\b");
+    private static final Pattern P_DL_TERMINATE_BODY = Pattern.compile(
+            "(?i)\\b(?:rrc(?:Connection)?Reject|rrc(?:Connection)?Release|paging|securityModeCommand|counterCheck)\\b");
+    private static final Pattern P_TITLE_NON_CONFIG = Pattern.compile(
+            "(?i)(?:\\bul[-_](?:dcch|ccch)\\b|complete|request|reject|release|capabilityinfo|capability\\s+info|informationtransfer|information\\s+transfer|measurement|paging|securitymode|countercheck)");
+    private static final Pattern P_NR_RECONFIG_IE = Pattern.compile("(?i)\\brrcReconfiguration\\b(?!Complete)");
+    private static final Pattern P_NR_SETUP_IE = Pattern.compile("(?i)\\brrcSetup\\b(?!Complete|Request|Reject)");
+    private static final Pattern P_NR_RESUME_IE = Pattern.compile("(?i)\\brrcResume\\b(?!Complete|Request|Reject)");
+    private static final Pattern P_UE_CAP_ENQ_IE = Pattern.compile("(?i)\\bueCapabilityEnquiry\\b");
+
+    // LTE deltaFList-PUCCH patterns
     private static final Pattern P_LTE_F1  = Pattern.compile("(?i)\\bdeltaF-PUCCH-Format1\\b\\s*(?:[:=]\\s*|\\s+)(?:deltaF\\s*)?(-?\\d+)");
     private static final Pattern P_LTE_F1B = Pattern.compile("(?i)\\bdeltaF-PUCCH-Format1b\\b\\s*(?:[:=]\\s*|\\s+)(?:deltaF\\s*)?(-?\\d+)");
     private static final Pattern P_LTE_F2  = Pattern.compile("(?i)\\bdeltaF-PUCCH-Format2\\b\\s*(?:[:=]\\s*|\\s+)(?:deltaF\\s*)?(-?\\d+)");
@@ -230,13 +304,15 @@ public final class SignalingParser {
     private static final Pattern P_P0_GRANT   = Pattern.compile("(?i)\\bp0-NominalWithGrant\\b\\s*(?:[:=]\\s*|\\s+)(-?\\d+)");
     private static final Pattern P_MSG1_FREQ  = Pattern.compile("(?i)\\bmsg1-FrequencyStart\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_SIB1_SUL   = Pattern.compile("(?i)\\bsupplementaryUplink\\b(?!\\s*(?:[:=]|->)?\\s*(?:absent|null|none|release)\\b)");
+    private static final Pattern P_SUL_BAND_IND = Pattern.compile("(?i)\\b(?:freqBandIndicatorNR|bandNR)(?:-r\\d+)?\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_RANAC      = Pattern.compile("(?i)\\branac\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_IMS_EMERG  = Pattern.compile("(?i)\\bims-EmergencySupport\\b\\s*(?:[:=]\\s*|\\s+)(?:true|1)\\b");
     private static final Pattern P_USE_FULL_RESUME_ID = Pattern.compile("(?i)\\buseFullResumeID\\b\\s*(?:[:=]\\s*|\\s+)(?:true|1)\\b");
     private static final Pattern P_HSR_FLAG   = Pattern.compile("(?i)\\bhighSpeedMeasFlag-r16\\b\\s*(?:[:=]\\s*|\\s+)(?:true|1)\\b");
     private static final Pattern P_RESTRICTED = Pattern.compile("(?i)\\brestrictedSetConfig\\b\\s*(?:[:=]\\s*|\\s+)(restrictedSetTypeA|restrictedSetTypeB|unrestrictedSet)\\b");
     private static final Pattern P_FREQ_7P5   = Pattern.compile("(?i)\\bfrequencyShift7p5khz\\b\\s*(?:[:=]\\s*|\\s+)(?:true|1)\\b");
-    private static final Pattern P_LTE_CRS    = Pattern.compile("(?i)\\blte-CRS-ToMatchAround\\b(?!\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b)");
+    private static final Pattern P_LTE_CRS_SETUP = Pattern.compile("(?i)\\blte-CRS-ToMatchAround\\b(?!\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b)");
+    private static final Pattern P_LTE_CRS_RELEASE = Pattern.compile("(?i)\\blte-CRS-ToMatchAround\\b\\s*(?:[:=]|->)\\s*release\\b");
 
     // RedCap patterns
     private static final Pattern P_REDCAP_COMMON = Pattern.compile("(?i)\\bredCap-ConfigCommon-r17\\b(?!\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b)");
@@ -259,48 +335,57 @@ public final class SignalingParser {
     private static final Pattern P_TDD_UL_SLOTS  = Pattern.compile("(?i)\\bnrofUplinkSlots\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_TDD_UL_SYM    = Pattern.compile("(?i)\\bnrofUplinkSymbols\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
 
-    // UE Capability Enquiry patterns (strictly excluding srs-SwitchingTimeRequest and uplinkTxSwitchRequest-r16)
+    // UE Capability Enquiry patterns
     private static final Pattern P_BAND_NR       = Pattern.compile("(?i)\\bbandNR(?:-r\\d+)?\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_MAX_CARRIERS  = Pattern.compile("(?i)\\bmaxCarriersRequested(?:DL|UL)\\b");
     private static final Pattern P_OMIT_ENDC     = Pattern.compile("(?i)\\bomitEN-DC\\b\\s*(?:[:=]\\s*|\\s+)(?:true|1)\\b");
     private static final Pattern P_RRC_SEG       = Pattern.compile("(?i)\\brrc-SegAllowed-r16\\b(?!\\s*(?:[:=]|->)?\\s*(?:false|0|absent|null|none)\\b)");
 
-    // NR RRC Setup patterns
-    private static final Pattern P_NR_DELTAF     = Pattern.compile("(?i)\\bdeltaF-PUCCH-f([0-4])\\b\\s*(?:[:=]\\s*|\\s+)(-?\\d+)");
-
-    // NR RRC Reconfiguration 1024QAM
-    private static final Pattern P_MCS_1024      = Pattern.compile("(?i)\\bmcs-Table(?:-r17)?\\b\\s*(?:[:=]\\s*|\\s+)qam1024\\b");
-
-    // NR dedicated Ericsson RRC patterns (SpCell scope)
+    // Scoped NR dedicated / BWP / SCell / CSI-RS / MAC patterns
+    private static final Pattern P_BWP_ID             = Pattern.compile("(?i)\\bbwp-Id\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_NR_DELTAF          = Pattern.compile("(?i)\\bdeltaF-PUCCH-f([0-4])\\b\\s*(?:[:=]\\s*|\\s+)(-?\\d+)");
+    private static final Pattern P_PUCCH_CFG_ACTIVE   = Pattern.compile("(?i)\\bpucch-Config\\b(?!\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b)");
+    private static final Pattern P_PUCCH_PC_ACTIVE    = Pattern.compile("(?i)\\bpucch-PowerControl\\b(?!\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b)");
+    private static final Pattern P_MCS_1024           = Pattern.compile("(?i)\\bmcs-Table(?:-r17)?\\b\\s*(?:[:=]\\s*|\\s+)qam1024\\b");
     private static final Pattern P_PDCCH_SCRAMBLING   = Pattern.compile("(?i)\\bpdcch-DMRS-ScramblingID\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_ALPHA_VAL          = Pattern.compile("(?i)\\balpha\\b\\s*(?:[:=]\\s*|\\s+)(alpha(?:0[4-9]|0|1))\\b");
-    private static final Pattern P_SR_RESOURCE_31     = Pattern.compile("(?i)\\bresource\\b\\s*(?:[:=]\\s*|\\s+)31\\b");
+    private static final Pattern P_TPC_DISABLED       = Pattern.compile("(?i)\\btpc-Accumulation\\b\\s*(?:[:=]|->)?\\s*disabled\\b");
+    private static final Pattern P_HOPPING_ID         = Pattern.compile("(?i)\\bhoppingId\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_SR_RESOURCE        = Pattern.compile("(?i)\\bresource\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_PUCCH_SET_ID       = Pattern.compile("(?i)\\bpucch-ResourceSetId\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_INT_TOKEN          = Pattern.compile("\\b(\\d+)\\b");
     private static final Pattern P_ZP_CSI_RS_ID       = Pattern.compile("(?i)\\bzp-CSI-RS-ResourceId\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_NZP_CSI_RS_ID      = Pattern.compile("(?i)\\bnzp-CSI-RS-ResourceId\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_NZP_SCRAMBLING_ID  = Pattern.compile("(?i)\\bscramblingID\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_DMRS_TYPE2         = Pattern.compile("(?i)\\bdmrs-Type\\b\\s*(?:[:=]\\s*|\\s+)type2\\b");
+    private static final Pattern P_DMRS_LEN2          = Pattern.compile("(?i)\\bmaxLength\\b\\s*(?:[:=]\\s*|\\s+)len2\\b");
     private static final Pattern P_BETA_ACK1          = Pattern.compile("(?i)\\bbetaOffsetACK-Index1\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_BETA_ACK2          = Pattern.compile("(?i)\\bbetaOffsetACK-Index2\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_BETA_ACK3          = Pattern.compile("(?i)\\bbetaOffsetACK-Index3\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
-    private static final Pattern P_BETA_CSI1          = Pattern.compile("(?i)\\bbetaOffsetCSI-Part1-Index1\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
-    private static final Pattern P_BETA_CSI2          = Pattern.compile("(?i)\\bbetaOffsetCSI-Part2-Index1\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_BETA_CSI1_1        = Pattern.compile("(?i)\\bbetaOffsetCSI-Part1-Index1\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_BETA_CSI1_2        = Pattern.compile("(?i)\\bbetaOffsetCSI-Part1-Index2\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_BETA_CSI2_1        = Pattern.compile("(?i)\\bbetaOffsetCSI-Part2-Index1\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_BETA_CSI2_2        = Pattern.compile("(?i)\\bbetaOffsetCSI-Part2-Index2\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
     private static final Pattern P_SRS_COMB2          = Pattern.compile("(?i)\\btransmissionComb\\b[\\s\\S]{0,80}?\\bn2\\b");
     private static final Pattern P_SRS_START4         = Pattern.compile("(?i)\\bstartPosition\\b\\s*(?:[:=]\\s*|\\s+)4\\b");
     private static final Pattern P_SRS_SEQ0           = Pattern.compile("(?i)\\bsequenceId\\b\\s*(?:[:=]\\s*|\\s+)0\\b");
     private static final Pattern P_SRS_RES_ID         = Pattern.compile("(?i)\\bsrs-ResourceId\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
-    private static final Pattern P_MAC_SR_PROHIBIT_16 = Pattern.compile("(?i)\\bsr-ProhibitTimer\\b\\s*(?:[:=]\\s*|\\s+)ms16\\b");
-    private static final Pattern P_MAC_RETX_BSR_1280  = Pattern.compile("(?i)\\bretxBSR-Timer\\b\\s*(?:[:=]\\s*|\\s+)sf1280\\b");
-    private static final Pattern P_MAC_PHR_PER_100    = Pattern.compile("(?i)\\bphr-PeriodicTimer\\b\\s*(?:[:=]\\s*|\\s+)sf100\\b");
-    private static final Pattern P_MAC_PHR_PROH_50    = Pattern.compile("(?i)\\bphr-ProhibitTimer\\b\\s*(?:[:=]\\s*|\\s+)sf50\\b");
-    private static final Pattern P_MAC_PHR_PWR_DB3    = Pattern.compile("(?i)\\bphr-Tx-PowerFactorChange\\b\\s*(?:[:=]\\s*|\\s+)dB3\\b");
-    private static final Pattern P_MAC_PHR_MODE_REAL  = Pattern.compile("(?i)\\bphr-ModeOtherCG\\b\\s*(?:[:=]\\s*|\\s+)real\\b");
+    private static final Pattern P_MAC_SR_PROHIBIT    = Pattern.compile("(?i)\\bsr-ProhibitTimer\\b\\s*(?:[:=]\\s*|\\s+)(ms\\d+)\\b");
+    private static final Pattern P_MAC_RETX_BSR       = Pattern.compile("(?i)\\bretxBSR-Timer\\b\\s*(?:[:=]\\s*|\\s+)(sf\\d+)\\b");
+    private static final Pattern P_MAC_PHR_PER        = Pattern.compile("(?i)\\bphr-PeriodicTimer\\b\\s*(?:[:=]\\s*|\\s+)(sf\\d+)\\b");
+    private static final Pattern P_MAC_PHR_PROH       = Pattern.compile("(?i)\\bphr-ProhibitTimer\\b\\s*(?:[:=]\\s*|\\s+)(sf\\d+)\\b");
+    private static final Pattern P_MAC_PHR_PWR        = Pattern.compile("(?i)\\bphr-Tx-PowerFactorChange\\b\\s*(?:[:=]\\s*|\\s+)(dB\\d+)\\b");
+    private static final Pattern P_MAC_PHR_MODE       = Pattern.compile("(?i)\\bphr-ModeOtherCG\\b\\s*(?:[:=]\\s*|\\s+)(real|virtual)\\b");
     private static final Pattern P_CSI_APERIODIC      = Pattern.compile("(?i)\\baperiodic\\b");
     private static final Pattern P_CSI_NON_APERIODIC  = Pattern.compile("(?i)\\b(?:periodic|semiPersistentOnPUCCH|semiPersistentOnPUSCH)\\b");
     private static final Pattern P_CSI_TIME_RESTR_OFF = Pattern.compile("(?i)\\btimeRestrictionForChannelMeasurements\\b\\s*(?:[:=]\\s*|\\s+)notConfigured\\b");
+    private static final Pattern P_RLF_TIMERS_ACTIVE  = Pattern.compile("(?i)\\brlf-TimersAndConstants\\b(?!\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b)");
+    private static final Pattern P_SCELL_INDEX        = Pattern.compile("(?i)\\bsCellIndex\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_SERV_CELL_INDEX    = Pattern.compile("(?i)\\bservCellIndex\\b\\s*(?:[:=]\\s*|\\s+)(\\d+)");
+    private static final Pattern P_SCG_RELEASE        = Pattern.compile("(?i)\\b(?:secondaryCellGroup|nr-SecondaryCellGroupConfig(?:-r\\d+)?)\\b\\s*(?:[:=]|->)\\s*(?:release|null|none|absent)\\b");
+    private static final Pattern P_PDSCH_CFG          = Pattern.compile("(?i)\\bpdsch-Config\\b");
 
-    // Bitstring helpers
-    private static final Pattern P_BIN_PREFIX    = Pattern.compile("(?i)(?:0b|'([01\\s]+)'b|([01]{4,64})|([01]{4}(?:\\s+[01]{4})+))");
     private static final Pattern P_BIN_DIGITS    = Pattern.compile("([01][01\\s]{3,})");
-    private static final Pattern P_HEX_PREFIX    = Pattern.compile("(?i)(?:0x|'([0-9a-f\\s]+)'h)\\s*([0-9a-f\\s]*)");
     private static final Pattern P_HEX_BARE      = Pattern.compile("(?i)\\b([0-9a-f]{1,16})\\b");
 
     public static ParsedSignaling parse(String title, String body) {
@@ -309,41 +394,63 @@ public final class SignalingParser {
             return out;
         }
 
-        String safeTitle = title == null ? "" : title;
+        String safeTitle = title == null ? "" : title.trim();
 
-        out.packetPci = extractInt(P_PACKET_PCI, body);
-        out.packetFrequency = extractInt(P_PACKET_FREQ, body);
+        out.rawPacketPci = extractInt(P_PACKET_PCI, body);
+        out.rawPacketFrequency = extractInt(P_PACKET_FREQ, body);
         out.packetPlmn = extractPacketPlmn(body);
 
-        boolean hasLteDeltaF = body.contains("deltaFList-PUCCH") || body.contains("deltaF-PUCCH-Format1");
+        // Direction detection BEFORE message classification so UL completes/requests never count as DL
+        boolean hasUlMarker = P_PDU_UL.matcher(body).find()
+                || P_UL_MSG_BODY.matcher(body).find()
+                || P_TITLE_NON_CONFIG.matcher(safeTitle).find();
+        boolean hasDlTerminate = P_DL_TERMINATE_BODY.matcher(body).find() && !P_NR_RECONFIG_IE.matcher(body).find()
+                && !P_NR_SETUP_IE.matcher(body).find() && !P_NR_RESUME_IE.matcher(body).find();
+
+        if (hasUlMarker || (P_PDU_UL.matcher(body).find() && !P_PDU_DL.matcher(body).find())) {
+            out.direction = Direction.UPLINK;
+            out.msgTypeLabel = detectMessageTypeLabel(safeTitle, body, out.direction);
+            classifyPacketRatHeader(safeTitle, body, out, false, false, false, false, false, false);
+            validateHeaderIds(out);
+            return out;
+        }
+        if (hasDlTerminate) {
+            out.direction = P_PDU_DL.matcher(body).find() ? Direction.DOWNLINK : Direction.UNKNOWN;
+            out.msgTypeLabel = detectMessageTypeLabel(safeTitle, body, out.direction);
+            classifyPacketRatHeader(safeTitle, body, out, false, false, false, false, false, false);
+            validateHeaderIds(out);
+            return out;
+        }
+
+        boolean hasLteDeltaF = containsIgnoreCase(body, "deltaFList-PUCCH") || containsIgnoreCase(body, "deltaF-PUCCH-Format1");
         boolean hasLteMbsfn = P_MBSFN_LIST.matcher(body).find();
         boolean isRrcReconfigEnvelope = isRrcReconfigEnvelope(safeTitle, body);
         boolean isLteSib1 = !isRrcReconfigEnvelope && isLteSib1Message(safeTitle, body);
         boolean isNrSib1 = !isRrcReconfigEnvelope && !isLteSib1 && isNrSib1Message(safeTitle, body);
         boolean isUeCap = isUeCapabilityEnquiry(safeTitle, body);
-        boolean isNrRrcSetup = isNrRrcSetupMessage(safeTitle, body);
-        boolean isNrRrcResume = isNrRrcResumeMessage(safeTitle, body);
+        boolean isNrRrcSetup = !isRrcReconfigEnvelope && isNrRrcSetupMessage(safeTitle, body);
+        boolean isNrRrcResume = !isRrcReconfigEnvelope && !isNrRrcSetup && isNrRrcResumeMessage(safeTitle, body);
         boolean isNrReconfig = isNrRrcReconfigMessage(safeTitle, body, isRrcReconfigEnvelope, isNrSib1);
+
+        if (isUeCap && !isUeCapabilityEnquiryForNr(body)) {
+            // Standalone LTE UE Capability Enquiry (eutra only): do NOT count as NR
+            out.isStandaloneLteUeCapEnquiry = true;
+            isUeCap = false;
+        }
 
         if (isTruncatedBody(body)) {
             out.isTruncated = true;
-            String lowerTitle = safeTitle.toLowerCase(Locale.ROOT);
-            out.isNrPacket = body.contains("NR5G")
-                    || isNrSib1 || isUeCap || isNrRrcSetup || isNrRrcResume || isNrReconfig
-                    || lowerTitle.contains("nr5g")
-                    || lowerTitle.contains("nr-rrc")
-                    || lowerTitle.contains("nr rrc");
-            out.isLtePacket = body.contains("LTE RRC")
-                    || body.contains("LTE-RRC")
-                    || body.contains("LTE_")
-                    || body.contains("rrcConnectionSetup")
-                    || body.contains("rrcConnectionReconfiguration")
-                    || body.contains("RRCConnectionReconfiguration")
-                    || isLteSib1
-                    || hasLteDeltaF
-                    || lowerTitle.contains("lte");
+            out.direction = P_PDU_DL.matcher(body).find() ? Direction.DOWNLINK : Direction.UNKNOWN;
+            out.msgTypeLabel = detectMessageTypeLabel(safeTitle, body, out.direction);
+            classifyPacketRatHeader(safeTitle, body, out, isLteSib1, hasLteDeltaF, isNrSib1, isUeCap,
+                    isNrRrcSetup || isNrRrcResume, isNrReconfig);
+            validateHeaderIds(out);
             return out;
         }
+
+        out.direction = (P_PDU_DL.matcher(body).find() || isLteSib1 || hasLteDeltaF || isNrSib1
+                || isUeCap || isNrRrcSetup || isNrRrcResume || isNrReconfig)
+                ? Direction.DOWNLINK : Direction.UNKNOWN;
 
         if (isLteSib1) {
             out.kind = MessageKind.LTE_SIB1;
@@ -360,6 +467,9 @@ public final class SignalingParser {
             if (out.kind == MessageKind.UNKNOWN) out.kind = MessageKind.NR_SIB1;
             if (!isNrRrcSetup && !isNrRrcResume && !isUeCap) {
                 out.isNrSib1 = true;
+                out.sib1Complete = !isNrReconfig
+                        && body.contains("cellAccessRelatedInfo")
+                        && body.contains("servingCellConfigCommon");
             }
             out.sib1Plmns.addAll(extractSib1Plmns(body));
             extractSib1CellId(body, out);
@@ -375,21 +485,47 @@ public final class SignalingParser {
         if (isNrRrcSetup) {
             if (out.kind == MessageKind.UNKNOWN) out.kind = MessageKind.NR_RRC_SETUP;
             out.isNrRrcSetup = true;
-            parseNrRrcSetup(body, out, true);
+            out.msgTypeLabel = "RRCSetup";
+            parseNrDedicatedContainer(body, out, true, false);
         } else if (isNrRrcResume) {
             if (out.kind == MessageKind.UNKNOWN) out.kind = MessageKind.NR_RRC_SETUP;
             out.isNrRrcResume = true;
-            parseNrRrcSetup(body, out, false);
+            out.msgTypeLabel = "RRCResume";
+            parseNrDedicatedContainer(body, out, false, false);
         }
 
         if (isNrReconfig) {
             if (out.kind == MessageKind.UNKNOWN) out.kind = MessageKind.NR_RRC_RECONFIG;
             out.isNrRrcReconfig = true;
+            out.msgTypeLabel = "RRCReconfiguration";
             parseNrRrcReconfig(body, out);
         }
 
+        if ("未知".equals(out.msgTypeLabel)) {
+            out.msgTypeLabel = detectMessageTypeLabel(safeTitle, body, out.direction);
+        }
+
+        classifyPacketRatHeader(safeTitle, body, out, isLteSib1,
+                out.kind == MessageKind.LTE_SIB2 || hasLteDeltaF || out.isStandaloneLteUeCapEnquiry,
+                isNrSib1, isUeCap, isNrRrcSetup || isNrRrcResume, isNrReconfig);
+
+        if ((out.packetPlmn == null || out.packetPlmn.isEmpty()) && !out.sib1Plmns.isEmpty()) {
+            out.packetPlmn = out.sib1Plmns.get(0);
+        }
+
+        validateHeaderIds(out);
+        syncLegacyAggregates(out);
+        return out;
+    }
+
+    private static void classifyPacketRatHeader(String safeTitle, String body, ParsedSignaling out,
+                                                boolean isLteSib1, boolean hasLteMsg,
+                                                boolean isNrSib1, boolean isUeCap,
+                                                boolean isNrSetupOrResume, boolean isNrReconfig) {
+        String lowerTitle = safeTitle.toLowerCase(Locale.ROOT);
         out.isNrPacket = body.contains("NR5G")
-                || isNrSib1 || isUeCap || isNrRrcSetup || isNrRrcResume || isNrReconfig;
+                || isNrSib1 || isUeCap || isNrSetupOrResume || isNrReconfig
+                || lowerTitle.contains("nr5g") || lowerTitle.contains("nr-rrc") || lowerTitle.contains("nr rrc");
         out.isLtePacket = body.contains("LTE RRC")
                 || body.contains("LTE-RRC")
                 || body.contains("LTE_")
@@ -397,21 +533,72 @@ public final class SignalingParser {
                 || body.contains("rrcConnectionReconfiguration")
                 || body.contains("RRCConnectionReconfiguration")
                 || isLteSib1
-                || out.kind == MessageKind.LTE_SIB2;
+                || hasLteMsg
+                || (lowerTitle.contains("lte") && !out.isNrPacket);
+    }
 
-        if ((out.packetPlmn == null || out.packetPlmn.isEmpty()) && !out.sib1Plmns.isEmpty()) {
-            out.packetPlmn = out.sib1Plmns.get(0);
+    private static void validateHeaderIds(ParsedSignaling out) {
+        boolean pureLte = out.isLtePacket && !out.isNrPacket;
+        if (out.rawPacketPci != null) {
+            boolean validPci = pureLte
+                    ? BandUtils.isValidLtePci(out.rawPacketPci)
+                    : BandUtils.isValidNrPci(out.rawPacketPci);
+            if (validPci) {
+                out.packetPci = out.rawPacketPci;
+                out.packetPciInvalid = false;
+            } else {
+                out.packetPci = null;
+                out.packetPciInvalid = true;
+            }
         }
+        if (out.rawPacketFrequency != null) {
+            boolean validFreq = pureLte
+                    ? BandUtils.isValidLteEarfcn(out.rawPacketFrequency)
+                    : BandUtils.isValidNrArfcn(out.rawPacketFrequency);
+            // Independent validation: NEVER discard valid frequency solely because PCI is 65535/invalid
+            out.packetFrequency = validFreq ? out.rawPacketFrequency : null;
+        }
+        if (out.targetNrPci != null && !BandUtils.isValidNrPci(out.targetNrPci)) {
+            out.targetNrPci = null;
+        }
+        if (out.targetNrArfcn != null && !BandUtils.isValidNrArfcn(out.targetNrArfcn)) {
+            out.targetNrArfcn = null;
+        }
+        if (out.hoppingIdCandidate != null && !BandUtils.isValidNrPci(out.hoppingIdCandidate)) {
+            out.hoppingIdCandidate = null;
+        }
+    }
 
-        return out;
+    private static String detectMessageTypeLabel(String title, String body, Direction dir) {
+        if (P_NR_RECONFIG_IE.matcher(body).find() || containsIgnoreCase(title, "RRCReconfiguration")) {
+            return dir == Direction.UPLINK ? "RRCReconfigurationComplete" : "RRCReconfiguration";
+        }
+        if (P_NR_SETUP_IE.matcher(body).find() || containsIgnoreCase(title, "RRCSetup")) {
+            return dir == Direction.UPLINK ? "RRCSetupComplete" : "RRCSetup";
+        }
+        if (P_NR_RESUME_IE.matcher(body).find() || containsIgnoreCase(title, "RRCResume")) {
+            return dir == Direction.UPLINK ? "RRCResumeComplete" : "RRCResume";
+        }
+        if (P_UE_CAP_ENQ_IE.matcher(body).find() || containsIgnoreCase(title, "UECapabilityEnquiry")) {
+            return "UECapabilityEnquiry";
+        }
+        if (containsIgnoreCase(body, "systemInformationBlockType1") || containsIgnoreCase(title, "SIB1")) {
+            return body.contains("LTE") && !body.contains("NR5G") ? "LTE SIB1" : "SIB1";
+        }
+        if (containsIgnoreCase(body, "deltaFList-PUCCH") || containsIgnoreCase(title, "SIB2")) {
+            return "LTE SIB2";
+        }
+        return title != null && !title.isEmpty() ? title : "未知";
     }
 
     private static boolean isRrcReconfigEnvelope(String title, String body) {
         String lowerTitle = title.toLowerCase(Locale.ROOT);
-        return body.contains("rrcReconfiguration")
-                || body.contains("RRCReconfiguration")
-                || body.contains("rrcConnectionReconfiguration")
-                || body.contains("RRCConnectionReconfiguration")
+        if (P_TITLE_NON_CONFIG.matcher(lowerTitle).find()) {
+            return false;
+        }
+        return P_NR_RECONFIG_IE.matcher(body).find()
+                || body.contains("rrcConnectionReconfiguration") && !body.contains("rrcConnectionReconfigurationComplete")
+                || body.contains("RRCConnectionReconfiguration") && !body.contains("RRCConnectionReconfigurationComplete")
                 || body.contains("mobilityFromNRCommand")
                 || body.contains("mobilityFromEUTRACommand")
                 || lowerTitle.contains("rrcreconfiguration")
@@ -466,11 +653,29 @@ public final class SignalingParser {
 
     private static boolean isUeCapabilityEnquiry(String title, String body) {
         String lowerTitle = title.toLowerCase(Locale.ROOT);
-        return body.contains("ueCapabilityEnquiry")
-                || body.contains("UECapabilityEnquiry")
+        if (containsIgnoreCase(body, "ueCapabilityInformation") || lowerTitle.contains("capabilityinfo")) {
+            return false;
+        }
+        return P_UE_CAP_ENQ_IE.matcher(body).find()
                 || body.contains("UE-CapabilityRequestFilterNR")
                 || body.contains("frequencyBandListFilter")
                 || (lowerTitle.contains("uecapabilityenquiry") && body.contains("bandNR"));
+    }
+
+    private static boolean isUeCapabilityEnquiryForNr(String body) {
+        if (body.contains("UE-CapabilityRequestFilterNR")
+                || body.contains("frequencyBandListFilter")
+                || containsIgnoreCase(body, "bandNR")
+                || containsIgnoreCase(body, "maxCarriersRequested")
+                || containsIgnoreCase(body, "omitEN-DC")
+                || containsIgnoreCase(body, "rrc-SegAllowed")) {
+            return true;
+        }
+        if (body.contains("NR5G")) {
+            return true;
+        }
+        // Check explicit rat-Type / capabilityRequest NR vs pure LTE [0] : eutra
+        return Pattern.compile("(?i)\\b(?:eutra-nr|rat-Type\\s*[:=]?\\s*nr|\\[\\d+\\]\\s*[:=]\\s*nr)\\b").matcher(body).find();
     }
 
     private static boolean isNrRrcSetupMessage(String title, String body) {
@@ -478,34 +683,33 @@ public final class SignalingParser {
             return false;
         }
         String lowerTitle = title.toLowerCase(Locale.ROOT);
-        if (body.contains("rrcSetupComplete") || body.contains("rrcSetupRequest")
-                || lowerTitle.contains("rrcsetupcomplete") || lowerTitle.contains("rrcsetuprequest")) {
+        if (P_TITLE_NON_CONFIG.matcher(lowerTitle).find()) {
             return false;
         }
-        return body.contains("rrcSetup")
-                || body.contains("RRCSetup")
-                || lowerTitle.contains("rrcsetup");
+        return P_NR_SETUP_IE.matcher(body).find() || lowerTitle.contains("rrcsetup");
     }
 
     private static boolean isNrRrcResumeMessage(String title, String body) {
         if (body.contains("rrcConnectionResume") && !body.contains("masterCellGroup")) {
             return false;
         }
-        return body.contains("rrcResume")
-                || body.contains("RRCResume")
-                || title.toLowerCase(Locale.ROOT).contains("rrcresume");
+        String lowerTitle = title.toLowerCase(Locale.ROOT);
+        if (P_TITLE_NON_CONFIG.matcher(lowerTitle).find()) {
+            return false;
+        }
+        return P_NR_RESUME_IE.matcher(body).find() || lowerTitle.contains("rrcresume");
     }
 
     private static boolean isNrRrcReconfigMessage(String title, String body,
                                                   boolean isEnvelope, boolean isNrSib1) {
-        if (body.contains("rrcReconfiguration")
-                || body.contains("RRCReconfiguration")
-                || title.toLowerCase(Locale.ROOT).contains("rrcreconfiguration")) {
+        String lowerTitle = title.toLowerCase(Locale.ROOT);
+        if (P_TITLE_NON_CONFIG.matcher(lowerTitle).find()) {
+            return false;
+        }
+        if (P_NR_RECONFIG_IE.matcher(body).find() || lowerTitle.contains("rrcreconfiguration")) {
             return true;
         }
         if (isEnvelope) {
-            // LTE RRCConnectionReconfiguration or MobilityFrom* — only treat as NR reconfig
-            // if it actually carries embedded NR config (e.g. EN-DC SCG / handover to NR).
             return body.contains("spCellConfigCommon")
                     || body.contains("spCellConfigDedicated")
                     || body.contains("secondaryCellGroup")
@@ -538,6 +742,7 @@ public final class SignalingParser {
         if (f1 != null && f1b != null && f2 != null && f2a != null && f2b != null) {
             out.lteDeltaFPucch = new int[]{f1, f1b, f2, f2a, f2b};
             out.lteVendor = matchLteVendor(f1, f1b, f2, f2a, f2b);
+            if ("未知".equals(out.msgTypeLabel)) out.msgTypeLabel = "LTE SIB2";
         }
 
         Matcher m = P_MBSFN_LIST.matcher(body);
@@ -565,16 +770,17 @@ public final class SignalingParser {
     }
 
     // -----------------------------------------------------------------------
-    // 2. NR SIB1 & ServingCellConfigCommon (shared by SIB1 and HO RRCReconfig)
+    // 2. NR SIB1 & ServingCellConfigCommon
     // -----------------------------------------------------------------------
 
     private static void parseNrSib1(String body, ParsedSignaling out) {
+        if ("未知".equals(out.msgTypeLabel)) out.msgTypeLabel = "SIB1";
         out.hasRanac = P_RANAC.matcher(body).find();
         out.imsEmergencySupport = P_IMS_EMERG.matcher(body).find();
         if (P_USE_FULL_RESUME_ID.matcher(body).find()) {
             out.useFullResumeId = true;
         }
-        out.redCapStatus = parseRedCap(body);
+        parseRedCap(body, out);
 
         String commonScope = extractNamedBlock(body, "servingCellConfigCommon");
         if (commonScope == null) {
@@ -582,14 +788,32 @@ public final class SignalingParser {
         }
         parseNrCommonCellConfig(commonScope, out);
 
-        // Also check top-level SIB1 body for HSR / DSS / RedCap / SUL if outside servingCellConfigCommon block
         if (out.hsrStatus != HsrStatus.CONFIRMED && P_HSR_FLAG.matcher(body).find()) {
             out.hsrStatus = HsrStatus.CONFIRMED;
+            out.hsrEvidenceDetail = appendHsrDetail(out.hsrEvidenceDetail, "highSpeedMeasFlag-r16=true");
         }
         if (!out.hasSib1Sul && P_SIB1_SUL.matcher(body).find()) {
             out.hasSib1Sul = true;
         }
-        if (!out.nrLteCrsRateMatch && P_LTE_CRS.matcher(body).find()) {
+        if (out.hasSib1Sul && out.sib1SulBand == null) {
+            out.sib1SulBand = extractSib1SulBand(body);
+        }
+        checkLteCrs(body, out);
+    }
+
+    private static Integer extractSib1SulBand(String body) {
+        String sulBlock = extractNamedBlock(body, "supplementaryUplink");
+        if (sulBlock == null) return null;
+        Integer band = extractInt(P_SUL_BAND_IND, sulBlock);
+        return (band != null && band > 0 && band <= 512) ? band : null;
+    }
+
+    private static void checkLteCrs(String scope, ParsedSignaling out) {
+        if (P_LTE_CRS_RELEASE.matcher(scope).find()) {
+            out.primaryLteCrsRelease = true;
+        }
+        if (P_LTE_CRS_SETUP.matcher(scope).find()) {
+            out.primaryLteCrsSetup = true;
             out.nrLteCrsRateMatch = true;
         }
     }
@@ -603,26 +827,30 @@ public final class SignalingParser {
         if (p0g != null) out.p0NominalWithGrant = p0g;
         Integer msg1 = extractInt(P_MSG1_FREQ, scope);
         if (msg1 != null) out.msg1FrequencyStart = msg1;
-        if (P_SIB1_SUL.matcher(scope).find()) out.hasSib1Sul = true;
+        if (P_SIB1_SUL.matcher(scope).find()) {
+            out.hasSib1Sul = true;
+            if (out.sib1SulBand == null) {
+                out.sib1SulBand = extractSib1SulBand(scope);
+            }
+        }
 
-        // High-Speed Rail
         if (P_HSR_FLAG.matcher(scope).find()) {
             out.hsrStatus = HsrStatus.CONFIRMED;
-        } else {
-            Matcher rm = P_RESTRICTED.matcher(scope);
-            while (rm.find()) {
-                String val = rm.group(1);
-                if (val != null) {
-                    if ("unrestrictedSet".equalsIgnoreCase(val)) {
-                        out.hsrUnrestricted = true;
-                    } else if (out.hsrStatus == HsrStatus.NONE) {
-                        out.hsrStatus = HsrStatus.CANDIDATE;
-                    }
+            out.hsrEvidenceDetail = appendHsrDetail(out.hsrEvidenceDetail, "highSpeedMeasFlag-r16=true");
+        }
+        Matcher rm = P_RESTRICTED.matcher(scope);
+        while (rm.find()) {
+            String val = rm.group(1);
+            if (val != null) {
+                out.hsrEvidenceDetail = appendHsrDetail(out.hsrEvidenceDetail, "restrictedSetConfig=" + val);
+                if ("unrestrictedSet".equalsIgnoreCase(val)) {
+                    out.hsrUnrestricted = true;
+                } else if (out.hsrStatus == HsrStatus.NONE) {
+                    out.hsrStatus = HsrStatus.CANDIDATE;
                 }
             }
         }
 
-        // TDD UL/DL Configuration (or explicit FDD when complete ServingCellConfigCommon omits TDD)
         parseTddConfiguration(scope, out);
         if (out.tddSlotPattern == null) {
             boolean hasDlConfig = scope.contains("downlinkConfigCommon") || scope.contains("frequencyInfoDL");
@@ -632,56 +860,56 @@ public final class SignalingParser {
             }
         }
 
-        // SSB Beams
         Integer beams = parseSsbBeamCount(scope);
         if (beams != null) out.ssbBeamCount = beams;
 
-        // DSS
         if (P_FREQ_7P5.matcher(scope).find()) {
             out.nrFreqShift7p5 = true;
         }
-        if (P_LTE_CRS.matcher(scope).find()) {
-            out.nrLteCrsRateMatch = true;
-        }
+        checkLteCrs(scope, out);
     }
 
-    private static String parseRedCap(String body) {
+    private static String appendHsrDetail(String existing, String token) {
+        if (token == null || token.isEmpty()) return existing;
+        if (existing == null || existing.isEmpty()) return token;
+        if (existing.contains(token)) return existing;
+        return existing + "; " + token;
+    }
+
+    private static void parseRedCap(String body, ParsedSignaling out) {
         String r1 = extractGroup(P_REDCAP_1RX, body);
         String r2 = extractGroup(P_REDCAP_2RX, body);
         String single = extractGroup(P_REDCAP_SINGLE, body);
         boolean hasConfig = P_REDCAP_COMMON.matcher(body).find();
 
+        String status = null;
         if (r1 == null && r2 == null && single == null) {
-            return hasConfig ? "支持" : null;
-        }
+            if (hasConfig) status = "支持";
+        } else {
+            boolean r1Barred = "barred".equalsIgnoreCase(r1);
+            boolean r2Barred = "barred".equalsIgnoreCase(r2);
+            boolean r1NotBarred = "notBarred".equalsIgnoreCase(r1);
+            boolean r2NotBarred = "notBarred".equalsIgnoreCase(r2);
 
-        boolean r1Barred = "barred".equalsIgnoreCase(r1);
-        boolean r2Barred = "barred".equalsIgnoreCase(r2);
-        boolean r1NotBarred = "notBarred".equalsIgnoreCase(r1);
-        boolean r2NotBarred = "notBarred".equalsIgnoreCase(r2);
-
-        if (r1 != null && r2 != null) {
-            if (r1NotBarred && r2NotBarred) return "支持";
-            if (r1Barred && r2NotBarred) return "仅2Rx";
-            if (r1NotBarred && r2Barred) return "仅1Rx";
-            if (r1Barred && r2Barred) return "禁止";
-        }
-
-        if (single != null) {
-            if ("barred".equalsIgnoreCase(single)) {
-                return "禁止";
+            if (r1 != null && r2 != null) {
+                if (r1NotBarred && r2NotBarred) status = "支持";
+                else if (r1Barred && r2NotBarred) status = "仅2Rx";
+                else if (r1NotBarred && r2Barred) status = "仅1Rx";
+                else if (r1Barred && r2Barred) status = "禁止";
+            } else if (single != null && r1 == null && r2 == null) {
+                status = "barred".equalsIgnoreCase(single) ? "禁止" : "支持";
+            } else if (r1Barred || r2Barred) {
+                if (r1NotBarred) status = "仅1Rx";
+                else if (r2NotBarred) status = "仅2Rx";
+                else status = "禁止";
+            } else {
+                status = "支持";
             }
-            if (r1 == null && r2 == null) {
-                return "支持";
-            }
         }
-
-        if (r1Barred || r2Barred) {
-            if (r1NotBarred) return "仅1Rx";
-            if (r2NotBarred) return "仅2Rx";
-            return "禁止";
+        out.redCapStatus = status;
+        if (status != null || hasConfig || r1 != null || r2 != null || single != null) {
+            out.redCapInfo = new RedCapInfo(hasConfig || status != null, r1, r2, single, status);
         }
-        return "支持";
     }
 
     private static Integer parseSsbBeamCount(String body) {
@@ -720,7 +948,6 @@ public final class SignalingParser {
         String trimmed = raw.trim();
         if (trimmed.isEmpty()) return 0;
 
-        // 1. Explicit binary: '11110000'B or 0b11110000
         String lower = trimmed.toLowerCase(Locale.ROOT);
         int quoteB = lower.indexOf("'b");
         if (quoteB > 0) {
@@ -739,7 +966,6 @@ public final class SignalingParser {
             return countOnesInBinaryDigits(lower.substring(2, end));
         }
 
-        // 2. Explicit hex: 'F0'H or 0xF0
         int quoteH = lower.indexOf("'h");
         if (quoteH > 0) {
             int firstQuote = trimmed.indexOf('\'');
@@ -751,7 +977,6 @@ public final class SignalingParser {
             return countOnesInHexDigits(lower.substring(2));
         }
 
-        // 3. Unquoted binary string (>= 4 binary digits, e.g. "11110000", "1111 0000", "11110000 (0xf0)")
         String beforeParen = trimmed;
         int parenIdx = trimmed.indexOf('(');
         if (parenIdx > 0) {
@@ -765,7 +990,6 @@ public final class SignalingParser {
             }
         }
 
-        // 4. Fallback bare hex (e.g., "F0", "80")
         Matcher hexMatcher = P_HEX_BARE.matcher(beforeParen);
         if (hexMatcher.find()) {
             return countOnesInHexDigits(hexMatcher.group(1));
@@ -854,6 +1078,13 @@ public final class SignalingParser {
         d = Math.max(0, Math.min(10, d));
         out.tddSlotPattern = d + ":" + (10 - d);
         out.tddSlotDetail = formatTddDetail(p1, hasP2 ? p2 : null, scsKhz);
+        String explanation = "摘要配比按全下行/全上行时隙估算，特殊时隙内灵活符号不作为已调度上下行方向。";
+        if (scsKhz > 0) {
+            out.tddInfo = new TddInfo(scsKhz, out.tddSlotPattern,
+                    "SCS " + scsKhz + "kHz · " + out.tddSlotDetail, explanation);
+        } else {
+            out.tddInfo = new TddInfo(-1, out.tddSlotPattern, out.tddSlotDetail, explanation);
+        }
     }
 
     private static TddPattern parseSingleTddPattern(String block) {
@@ -963,6 +1194,7 @@ public final class SignalingParser {
     // -----------------------------------------------------------------------
 
     private static void parseNrUeCapEnquiry(String body, ParsedSignaling out) {
+        if ("未知".equals(out.msgTypeLabel)) out.msgTypeLabel = "UECapabilityEnquiry";
         Matcher bandM = P_BAND_NR.matcher(body);
         while (bandM.find()) {
             try {
@@ -1001,68 +1233,16 @@ public final class SignalingParser {
     }
 
     // -----------------------------------------------------------------------
-    // 4. NR RRC Setup / Resume
+    // 4 & 5. NR RRC Setup / Resume / Reconfiguration (Scoped CG / BWP / SCell)
     // -----------------------------------------------------------------------
-
-    private static void parseNrRrcSetup(String body, ParsedSignaling out, boolean allowMissingPucchHint) {
-        String scope = stripNamedBlocks(body, "sCellToAddModList", "sCellToReleaseList");
-        boolean any = extractNrPucchDeltaF(scope, out);
-        parseNrDedicatedEricssonClues(scope, out);
-
-        if (!any && allowMissingPucchHint) {
-            boolean hasCompleteNrSetupStructure = (scope.contains("spCellConfigDedicated")
-                    || scope.contains("masterCellGroup"))
-                    && (scope.contains("uplinkConfig")
-                    || scope.contains("initialUplinkBWP")
-                    || scope.contains("pucch-Config"));
-            if (hasCompleteNrSetupStructure && !scope.contains("pucch-PowerControl")) {
-                out.rrcSetupMissingPucchPowerControl = true;
-            }
-        }
-    }
-
-    private static boolean extractNrPucchDeltaF(String scope, ParsedSignaling out) {
-        Integer[] vals = out.nrPucchDeltaF != null ? out.nrPucchDeltaF : new Integer[5];
-        boolean any = false;
-        Matcher m = P_NR_DELTAF.matcher(scope);
-        while (m.find()) {
-            try {
-                int idx = Integer.parseInt(m.group(1));
-                int val = Integer.parseInt(m.group(2));
-                if (idx >= 0 && idx < 5) {
-                    vals[idx] = val;
-                    any = true;
-                }
-            } catch (NumberFormatException ignored) {
-            }
-        }
-        if (any) {
-            out.nrPucchDeltaF = vals;
-            out.hasAnyNrPucchDeltaF = true;
-        }
-        return any;
-    }
-
-    // -----------------------------------------------------------------------
-    // 5. NR RRC Reconfiguration (including Handover & EN-DC SCG Addition/Change)
-    // -----------------------------------------------------------------------
-
-    private static final Pattern P_PDSCH_CFG     = Pattern.compile("(?i)\\bpdsch-Config\\b");
 
     private static void parseNrRrcReconfig(String body, ParsedSignaling out) {
-        // Strip SCell lists so SCell TDD/power/MCS configs never pollute the serving PCell/PSCell
-        String spCellScope = stripNamedBlocks(body, "sCellToAddModList", "sCellToReleaseList");
-
-        // 1. Target cell ServingCellConfigCommon during connected handover / SCG reconfig
-        String spCellCommon = extractNamedBlock(spCellScope, "spCellConfigCommon");
-        if (spCellCommon != null) {
-            out.targetNrPci = extractInt(P_ASN_PHYS_CELL_ID, spCellCommon);
-            out.targetNrArfcn = extractInt(P_ASN_ABS_FREQ_SSB, spCellCommon);
-            parseNrCommonCellConfig(spCellCommon, out);
+        if (P_SCG_RELEASE.matcher(body).find()) {
+            out.scgReleased = true;
         }
 
-        // 2. Dedicated SIB1 delivery inside RRCReconfiguration (3GPP TS 38.331)
-        String dedicatedSib1 = extractNamedBlock(spCellScope, "dedicatedSIB1-Delivery");
+        String dedScope = stripNamedBlocks(body, "sCellToAddModList", "sCellToReleaseList");
+        String dedicatedSib1 = extractNamedBlock(dedScope, "dedicatedSIB1-Delivery");
         if (dedicatedSib1 != null) {
             out.isNrSib1 = true;
             out.sib1Plmns.addAll(extractSib1Plmns(dedicatedSib1));
@@ -1072,19 +1252,437 @@ public final class SignalingParser {
             }
         }
 
-        // 3. Dedicated PUCCH deltaF if present on SpCell (without triggering missing-PUCCH Ericsson hint)
-        extractNrPucchDeltaF(spCellScope, out);
-        parseNrDedicatedEricssonClues(spCellScope, out);
+        parseNrDedicatedContainer(body, out, false, true);
+    }
 
-        // 4. DSS LTE CRS rate matching
-        if (P_LTE_CRS.matcher(spCellScope).find()) {
-            out.nrLteCrsRateMatch = true;
+    private static void parseNrDedicatedContainer(String body, ParsedSignaling out,
+                                                  boolean isDirectRrcSetup, boolean isReconfig) {
+        List<String> mcgBlocks = extractAllNamedBlocks(body, "masterCellGroup");
+        List<String> scgBlocks = extractAllNamedBlocks(body, "secondaryCellGroup");
+
+        if (mcgBlocks.isEmpty() && scgBlocks.isEmpty()) {
+            parseCellGroupContent(body, CellGroupType.MCG, out, isDirectRrcSetup, isReconfig);
+            return;
         }
 
-        // 5. DL 1024QAM strictly inside pdsch-Config (never pusch-Config)
-        String[] lines = spCellScope.split("\\r?\\n");
-        int braceDepth = 0;
+        for (String mcg : mcgBlocks) {
+            parseCellGroupContent(mcg, CellGroupType.MCG, out, isDirectRrcSetup, isReconfig);
+        }
+        for (String scg : scgBlocks) {
+            parseCellGroupContent(scg, CellGroupType.SCG, out, false, isReconfig);
+        }
 
+        // Handle top-level compact fragments outside masterCellGroup/secondaryCellGroup (e.g. csi-MeasConfig)
+        String remainder = stripNamedBlocks(body, "masterCellGroup", "secondaryCellGroup");
+        if (containsDedicatedOrCsiKeywords(remainder)) {
+            parseCellGroupContent(remainder, CellGroupType.MCG, out, false, isReconfig);
+        }
+    }
+
+    private static boolean containsDedicatedOrCsiKeywords(String text) {
+        if (text == null || text.isEmpty()) return false;
+        return containsIgnoreCase(text, "csi-ReportConfigToAddModList")
+                || containsIgnoreCase(text, "nzp-CSI-RS-ResourceToAddModList")
+                || containsIgnoreCase(text, "nzp-CSI-RS-ResourceToReleaseList")
+                || containsIgnoreCase(text, "spCellConfig")
+                || containsIgnoreCase(text, "sCellToAddModList")
+                || containsIgnoreCase(text, "sCellToReleaseList")
+                || containsIgnoreCase(text, "betaOffsets")
+                || containsIgnoreCase(text, "pdcch-DMRS-ScramblingID");
+    }
+
+    private static void parseCellGroupContent(String cgBlock, CellGroupType group, ParsedSignaling out,
+                                              boolean isDirectRrcSetup, boolean isReconfig) {
+        if (cgBlock == null || cgBlock.isEmpty()) return;
+
+        // 1. Parse SCells within this CellGroup first, then strip so they never pollute SpCell
+        for (String scellList : extractAllNamedBlocks(cgBlock, "sCellToAddModList")) {
+            parseSCellAddModList(scellList, group, out);
+        }
+        for (String relList : extractAllNamedBlocks(cgBlock, "sCellToReleaseList")) {
+            parseSCellReleaseList(relList, group, out);
+        }
+
+        String spScope = stripNamedBlocks(cgBlock, "sCellToAddModList", "sCellToReleaseList");
+
+        // 2. Direct RRCSetup rlf-TimersAndConstants (strictly NOT RRCResume / RRCReconfiguration)
+        if (isDirectRrcSetup && !out.isNrRrcResume && !isReconfig && group == CellGroupType.MCG) {
+            if (P_RLF_TIMERS_ACTIVE.matcher(spScope).find()) {
+                out.rrcSetupHasDirectRlfTimers = true;
+            }
+        }
+
+        // 3. Target SpCell common config (HO / SCG addition/change) + SCG spCellConfig servCellIndex
+        String spCellCommon = extractNamedBlock(spScope, "spCellConfigCommon");
+        if (spCellCommon != null) {
+            Integer tPci = extractInt(P_ASN_PHYS_CELL_ID, spCellCommon);
+            if (tPci != null && BandUtils.isValidNrPci(tPci)) out.targetNrPci = tPci;
+            Integer tArfcn = extractInt(P_ASN_ABS_FREQ_SSB, spCellCommon);
+            if (tArfcn != null && BandUtils.isValidNrArfcn(tArfcn)) out.targetNrArfcn = tArfcn;
+            parseNrCommonCellConfig(spCellCommon, out);
+        }
+
+        if (group == CellGroupType.SCG) {
+            for (String spCell : extractAllNamedBlocks(spScope, "spCellConfig")) {
+                String spHeaderOnly = stripNamedBlocks(spCell, "spCellConfigCommon", "spCellConfigDedicated", "reconfigurationWithSync");
+                Integer idx = extractInt(P_SERV_CELL_INDEX, spHeaderOnly);
+                if (idx != null) {
+                    out.scgSpCellServCellIndex = idx;
+                }
+            }
+        }
+
+        // 4. Primary CRS rate matching setup vs explicit release
+        checkLteCrs(spScope, out);
+
+        // 5. hoppingId candidate (SpCell scope only)
+        Integer hop = extractInt(P_HOPPING_ID, spScope);
+        if (hop != null && BandUtils.isValidNrPci(hop)) {
+            out.hoppingIdCandidate = hop;
+        }
+
+        // 6. MAC config slices (same mac-CellGroupConfig container)
+        for (String macBlock : extractAllNamedBlocks(spScope, "mac-CellGroupConfig")) {
+            MacConfigSlice slice = new MacConfigSlice();
+            slice.group = group;
+            slice.srProhibitTimer = extractGroup(P_MAC_SR_PROHIBIT, macBlock);
+            slice.retxBsrTimer = extractGroup(P_MAC_RETX_BSR, macBlock);
+            slice.phrPeriodicTimer = extractGroup(P_MAC_PHR_PER, macBlock);
+            slice.phrProhibitTimer = extractGroup(P_MAC_PHR_PROH, macBlock);
+            slice.phrTxPowerFactorChange = extractGroup(P_MAC_PHR_PWR, macBlock);
+            slice.phrModeOtherCg = extractGroup(P_MAC_PHR_MODE, macBlock);
+            slice.sourceMsgType = out.msgTypeLabel;
+            slice.sourceDirection = out.direction;
+            out.macConfigs.add(slice);
+        }
+
+        // 7. Scoped Uplink BWPs: initialUplinkBWP + each uplinkBWP-ToAddModList item
+        for (String initUl : extractAllNamedBlocks(spScope, "initialUplinkBWP")) {
+            parseUplinkBwpBlock(initUl, group, 0, true, out);
+        }
+        int syntheticUlIdx = 1;
+        for (String ulList : extractAllNamedBlocks(spScope, "uplinkBWP-ToAddModList")) {
+            for (String item : splitListItems(ulList)) {
+                Integer bwpId = extractInt(P_BWP_ID, item);
+                int id = bwpId != null ? bwpId : (100 + syntheticUlIdx);
+                syntheticUlIdx++;
+                parseUplinkBwpBlock(item, group, id, false, out);
+            }
+        }
+        String ulRemainder = stripNamedBlocks(spScope, "initialUplinkBWP", "uplinkBWP-ToAddModList",
+                "initialDownlinkBWP", "downlinkBWP-ToAddModList");
+        if (containsUplinkDedicatedFields(ulRemainder)) {
+            parseUplinkBwpBlock(ulRemainder, group, 0, true, out);
+        }
+
+        // 8. Scoped Downlink BWPs: initialDownlinkBWP + each downlinkBWP-ToAddModList item
+        for (String initDl : extractAllNamedBlocks(spScope, "initialDownlinkBWP")) {
+            parseDownlinkBwpBlock(initDl, group, 0, true, out);
+        }
+        int syntheticDlIdx = 1;
+        for (String dlList : extractAllNamedBlocks(spScope, "downlinkBWP-ToAddModList")) {
+            for (String item : splitListItems(dlList)) {
+                Integer bwpId = extractInt(P_BWP_ID, item);
+                int id = bwpId != null ? bwpId : (100 + syntheticDlIdx);
+                syntheticDlIdx++;
+                parseDownlinkBwpBlock(item, group, id, false, out);
+            }
+        }
+        if (containsDownlinkDedicatedFields(ulRemainder)) {
+            parseDownlinkBwpBlock(ulRemainder, group, 0, true, out);
+        }
+
+        // 9. NZP-CSI-RS (add/mod + explicit release) & CSI Report Config (SpCell csi-MeasConfig)
+        parseNzpCsiRs(spScope, group, out);
+        for (String csiBlock : extractAllNamedBlocks(spScope, "csi-ReportConfigToAddModList")) {
+            for (String item : splitListItems(csiBlock)) {
+                if (P_CSI_APERIODIC.matcher(item).find() && P_CSI_TIME_RESTR_OFF.matcher(item).find()) {
+                    out.hasCsiAperiodicNoTimeRestr = true;
+                }
+                if (P_CSI_NON_APERIODIC.matcher(item).find()) {
+                    out.hasCsiNonAperiodic = true;
+                }
+            }
+        }
+
+        // 10. Tightened missing PUCCH power control check ONLY on complete RRCSetup with explicit active pucch-Config
+        if (isDirectRrcSetup && group == CellGroupType.MCG) {
+            boolean hasExplicitPucchCfg = false;
+            boolean hasAnyPucchPowerCtrlOrDeltaF = false;
+            for (BwpPucchConfig cfg : out.bwpPucchConfigs) {
+                if (cfg.hasPucchConfig) hasExplicitPucchCfg = true;
+                if (cfg.hasPucchPowerControl || cfg.deltaF != null) hasAnyPucchPowerCtrlOrDeltaF = true;
+            }
+            if (hasExplicitPucchCfg && !hasAnyPucchPowerCtrlOrDeltaF) {
+                out.rrcSetupMissingPucchPowerControl = true;
+            }
+        }
+    }
+
+    private static boolean containsUplinkDedicatedFields(String s) {
+        return containsIgnoreCase(s, "pucch-PowerControl")
+                || containsIgnoreCase(s, "pucch-Config")
+                || containsIgnoreCase(s, "pusch-PowerControl")
+                || containsIgnoreCase(s, "pusch-Config")
+                || containsIgnoreCase(s, "betaOffsets")
+                || containsIgnoreCase(s, "resourceSetToAddModList")
+                || containsIgnoreCase(s, "schedulingRequestResourceToAddModList")
+                || containsIgnoreCase(s, "srs-ResourceToAddModList")
+                || containsIgnoreCase(s, "deltaF-PUCCH-f");
+    }
+
+    private static boolean containsDownlinkDedicatedFields(String s) {
+        return containsIgnoreCase(s, "pdcch-DMRS-ScramblingID")
+                || containsIgnoreCase(s, "zp-CSI-RS-Resource")
+                || containsIgnoreCase(s, "pdsch-Config")
+                || containsIgnoreCase(s, "dmrs-Downlink");
+    }
+
+    private static void parseUplinkBwpBlock(String ulBlock, CellGroupType group, int bwpId,
+                                            boolean initialBwp, ParsedSignaling out) {
+        if (ulBlock == null || ulBlock.isEmpty()) return;
+
+        // PUCCH config for this BWP
+        boolean hasPucchCfg = P_PUCCH_CFG_ACTIVE.matcher(ulBlock).find();
+        boolean hasPucchPc = P_PUCCH_PC_ACTIVE.matcher(ulBlock).find();
+        Integer[] deltaF = extractNrPucchDeltaFArray(ulBlock);
+
+        BwpPucchConfig pucch = new BwpPucchConfig();
+        pucch.group = group;
+        pucch.bwpId = bwpId;
+        pucch.initialBwp = initialBwp;
+        pucch.hasPucchConfig = hasPucchCfg;
+        pucch.hasPucchPowerControl = hasPucchPc || deltaF != null;
+        pucch.deltaF = deltaF;
+        pucch.sourceMsgType = out.msgTypeLabel;
+        pucch.sourceDirection = out.direction;
+
+        for (String srBlock : extractAllNamedBlocks(ulBlock, "schedulingRequestResourceToAddModList")) {
+            Matcher srm = P_SR_RESOURCE.matcher(srBlock);
+            while (srm.find()) {
+                try {
+                    pucch.srResources.add(Integer.parseInt(srm.group(1)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+
+        for (String resSetsBlock : extractAllNamedBlocks(ulBlock, "resourceSetToAddModList")) {
+            Matcher setM = P_PUCCH_SET_ID.matcher(resSetsBlock);
+            int prevEnd = -1;
+            int prevId = -1;
+            while (setM.find()) {
+                if (prevId >= 0) {
+                    Set<Integer> ids = extractPucchResourceListIds(resSetsBlock.substring(prevEnd, setM.start()));
+                    if (ids != null) pucch.resourceSets.put(prevId, ids);
+                }
+                try {
+                    prevId = Integer.parseInt(setM.group(1));
+                } catch (NumberFormatException e) {
+                    prevId = -1;
+                }
+                prevEnd = setM.end();
+            }
+            if (prevId >= 0) {
+                Set<Integer> ids = extractPucchResourceListIds(resSetsBlock.substring(prevEnd));
+                if (ids != null) pucch.resourceSets.put(prevId, ids);
+            }
+        }
+
+        if (pucch.hasPucchConfig || pucch.hasPucchPowerControl || pucch.deltaF != null
+                || !pucch.resourceSets.isEmpty() || !pucch.srResources.isEmpty()) {
+            out.bwpPucchConfigs.add(pucch);
+        }
+
+        // PUSCH config for this BWP (alpha, tpc-Accumulation, BetaOffsets)
+        BwpPuschConfig pusch = new BwpPuschConfig();
+        pusch.group = group;
+        pusch.bwpId = bwpId;
+        pusch.initialBwp = initialBwp;
+        pusch.sourceMsgType = out.msgTypeLabel;
+        pusch.sourceDirection = out.direction;
+
+        List<String> alphaScopes = extractAllNamedBlocks(ulBlock, "p0-AlphaSets");
+        if (alphaScopes.isEmpty()) {
+            alphaScopes = extractAllNamedBlocks(ulBlock, "pusch-PowerControl");
+        }
+        if (alphaScopes.isEmpty() && containsIgnoreCase(ulBlock, "alpha")) {
+            alphaScopes = Collections.singletonList(ulBlock);
+        }
+        for (String alphaScope : alphaScopes) {
+            Matcher am = P_ALPHA_VAL.matcher(alphaScope);
+            while (am.find()) {
+                pusch.alphas.add(am.group(1).toLowerCase(Locale.ROOT));
+            }
+        }
+        if (P_TPC_DISABLED.matcher(ulBlock).find()) {
+            pusch.tpcAccumulationDisabled = Boolean.TRUE;
+        }
+
+        List<String> betaBlocks = extractAllNamedBlocks(ulBlock, "betaOffsets");
+        if (betaBlocks.isEmpty() && containsIgnoreCase(ulBlock, "betaOffsetACK-Index1")) {
+            betaBlocks = Collections.singletonList(ulBlock);
+        }
+        String bwpLabel = pusch.scopeLabel();
+        for (String betaBlock : betaBlocks) {
+            String sourceKind = containsIgnoreCase(betaBlock, "dynamic") ? "dynamic" : "semiStatic";
+            List<String> groupItems = splitListItems(betaBlock);
+            for (String item : groupItems) {
+                // Also split if multiple betaOffsetACK-Index1 appear consecutively inside one item
+                Matcher bm = P_BETA_ACK1.matcher(item);
+                List<Integer> starts = new ArrayList<>();
+                while (bm.find()) starts.add(bm.start());
+                if (starts.isEmpty()) {
+                    BetaOffsetGroup g = parseBetaGroupSpan(item, sourceKind, bwpLabel, out.msgTypeLabel, out.direction);
+                    if (g != null) pusch.betaGroups.add(g);
+                } else {
+                    for (int k = 0; k < starts.size(); k++) {
+                        int s = starts.get(k);
+                        int e = (k + 1 < starts.size()) ? starts.get(k + 1) : item.length();
+                        BetaOffsetGroup g = parseBetaGroupSpan(item.substring(s, e), sourceKind, bwpLabel, out.msgTypeLabel, out.direction);
+                        if (g != null) pusch.betaGroups.add(g);
+                    }
+                }
+            }
+        }
+
+        // Track UL 1024QAM inside pusch-Config strictly separate from pdsch-Config
+        for (String puschBlock : extractAllNamedBlocks(ulBlock, "pusch-Config")) {
+            String withoutPdsch = stripNamedBlocks(puschBlock, "pdsch-Config");
+            if (P_MCS_1024.matcher(withoutPdsch).find()) {
+                pusch.ul1024Qam = true;
+            }
+        }
+
+        if (!pusch.alphas.isEmpty() || pusch.tpcAccumulationDisabled != null
+                || !pusch.betaGroups.isEmpty() || pusch.ul1024Qam) {
+            out.bwpPuschConfigs.add(pusch);
+        }
+
+        // SRS resources in this BWP
+        for (String srsBlock : extractAllNamedBlocks(ulBlock, "srs-ResourceToAddModList")) {
+            for (String item : splitListItems(srsBlock)) {
+                Matcher rm = P_SRS_RES_ID.matcher(item);
+                List<Integer> starts = new ArrayList<>();
+                while (rm.find()) starts.add(rm.start());
+                if (starts.isEmpty()) {
+                    boolean comb2 = P_SRS_COMB2.matcher(item).find();
+                    boolean start4 = P_SRS_START4.matcher(item).find();
+                    boolean seq0 = P_SRS_SEQ0.matcher(item).find();
+                    if (comb2 || start4 || seq0) {
+                        out.srsResources.add(new SrsResourceEntry(group, bwpId, 0, comb2, start4, seq0));
+                    }
+                } else {
+                    for (int k = 0; k < starts.size(); k++) {
+                        int s = starts.get(k);
+                        int e = (k + 1 < starts.size()) ? starts.get(k + 1) : item.length();
+                        String span = item.substring(s, e);
+                        Integer resId = extractInt(P_SRS_RES_ID, span);
+                        out.srsResources.add(new SrsResourceEntry(group, bwpId,
+                                resId != null ? resId : k,
+                                P_SRS_COMB2.matcher(span).find(),
+                                P_SRS_START4.matcher(span).find(),
+                                P_SRS_SEQ0.matcher(span).find()));
+                    }
+                }
+            }
+        }
+    }
+
+    private static BetaOffsetGroup parseBetaGroupSpan(String span, String sourceKind, String bwpScope,
+                                                      String msgType, Direction direction) {
+        BetaOffsetGroup g = new BetaOffsetGroup(sourceKind, bwpScope, msgType, direction);
+        g.values[0] = extractInt(P_BETA_ACK1, span);
+        g.values[1] = extractInt(P_BETA_ACK2, span);
+        g.values[2] = extractInt(P_BETA_ACK3, span);
+        g.values[3] = extractInt(P_BETA_CSI1_1, span);
+        g.values[4] = extractInt(P_BETA_CSI1_2, span);
+        g.values[5] = extractInt(P_BETA_CSI2_1, span);
+        g.values[6] = extractInt(P_BETA_CSI2_2, span);
+        for (Integer v : g.values) {
+            if (v != null) return g;
+        }
+        return null;
+    }
+
+    private static void parseDownlinkBwpBlock(String dlBlock, CellGroupType group, int bwpId,
+                                              boolean initialBwp, ParsedSignaling out) {
+        if (dlBlock == null || dlBlock.isEmpty()) return;
+
+        BwpPdschConfig pdsch = new BwpPdschConfig();
+        pdsch.group = group;
+        pdsch.bwpId = bwpId;
+        pdsch.initialBwp = initialBwp;
+        pdsch.sourceMsgType = out.msgTypeLabel;
+        pdsch.sourceDirection = out.direction;
+
+        // PDCCH DMRS scrambling IDs
+        Matcher scramM = P_PDCCH_SCRAMBLING.matcher(dlBlock);
+        while (scramM.find()) {
+            try {
+                int id = Integer.parseInt(scramM.group(1));
+                if (id >= 0 && id <= 65535) {
+                    pdsch.pdcchScramblingIds.add(id);
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+
+        // ZP-CSI-RS add/mod and release
+        for (String zpBlock : extractAllNamedBlocks(dlBlock, "zp-CSI-RS-ResourceToAddModList")) {
+            Matcher zpM = P_ZP_CSI_RS_ID.matcher(zpBlock);
+            while (zpM.find()) {
+                try {
+                    pdsch.zpCsiRsAddIds.add(Integer.parseInt(zpM.group(1)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+        for (String relBlock : extractAllNamedBlocks(dlBlock, "zp-CSI-RS-ResourceToReleaseList")) {
+            Matcher m = P_INT_TOKEN.matcher(stripReleaseListHeader(relBlock, "zp-CSI-RS-ResourceToReleaseList"));
+            while (m.find()) {
+                try {
+                    pdsch.zpCsiRsReleaseIds.add(Integer.parseInt(m.group(1)));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
+
+        // Same-DMRS-block type2 + maxLength=len2 check (never mix MappingTypeA and MappingTypeB!)
+        List<String> dmrsBlocks = new ArrayList<>();
+        dmrsBlocks.addAll(extractAllNamedBlocks(dlBlock, "dmrs-DownlinkForPDSCH-MappingTypeA"));
+        dmrsBlocks.addAll(extractAllNamedBlocks(dlBlock, "dmrs-DownlinkForPDSCH-MappingTypeB"));
+        for (String db : dmrsBlocks) {
+            if (P_DMRS_TYPE2.matcher(db).find() && P_DMRS_LEN2.matcher(db).find()) {
+                pdsch.hasDmrsType2Len2 = true;
+            }
+        }
+        if (dmrsBlocks.isEmpty()) {
+            for (String pb : extractAllNamedBlocks(dlBlock, "pdsch-Config")) {
+                String clean = stripNamedBlocks(pb, "pusch-Config");
+                if (P_DMRS_TYPE2.matcher(clean).find() && P_DMRS_LEN2.matcher(clean).find()) {
+                    pdsch.hasDmrsType2Len2 = true;
+                }
+            }
+        }
+
+        // DL 1024QAM strictly inside pdsch-Config
+        if (hasDl1024QamInPdsch(dlBlock)) {
+            pdsch.dl1024Qam = true;
+        }
+
+        if (!pdsch.pdcchScramblingIds.isEmpty() || !pdsch.zpCsiRsAddIds.isEmpty()
+                || !pdsch.zpCsiRsReleaseIds.isEmpty() || pdsch.hasDmrsType2Len2 || pdsch.dl1024Qam) {
+            out.bwpPdschConfigs.add(pdsch);
+        }
+    }
+
+    private static boolean hasDl1024QamInPdsch(String scope) {
+        if (!containsIgnoreCase(scope, "pdsch-Config") || !containsIgnoreCase(scope, "qam1024")) {
+            return false;
+        }
+        String[] lines = scope.split("\\r?\\n");
+        int braceDepth = 0;
         boolean inPdschConfig = false;
         boolean pdschUsedBraces = false;
         int pdschIndent = -1;
@@ -1127,7 +1725,7 @@ public final class SignalingParser {
             }
 
             if (inPdschConfig && P_MCS_1024.matcher(trimmed).find()) {
-                out.dl1024Qam = true;
+                return true;
             }
 
             braceDepth += openBraces - closeBraces;
@@ -1136,181 +1734,205 @@ public final class SignalingParser {
                 pdschUsedBraces = false;
             }
         }
+        return false;
     }
 
-    private static void parseNrDedicatedEricssonClues(String spCellScope, ParsedSignaling out) {
-        if (spCellScope == null || spCellScope.isEmpty()) return;
-
-        // 1. PDCCH DMRS scrambling IDs
-        Matcher scramM = P_PDCCH_SCRAMBLING.matcher(spCellScope);
-        while (scramM.find()) {
-            try {
-                int id = Integer.parseInt(scramM.group(1));
-                if (id >= 0 && id <= 65535) {
-                    out.pdcchDmrsScramblingIds.add(id);
-                }
-            } catch (NumberFormatException ignored) {
-            }
-        }
-
-        // 2. PUSCH alpha (alpha1 full pathloss compensation vs partial alpha across all BWPs)
-        java.util.List<String> alphaScopes = extractAllNamedBlocks(spCellScope, "p0-AlphaSets");
-        if (alphaScopes.isEmpty()) {
-            alphaScopes = extractAllNamedBlocks(spCellScope, "pusch-PowerControl");
-        }
-        boolean sawAlpha1 = false;
-        boolean sawPartial = false;
-        for (String alphaScope : alphaScopes) {
-            Matcher am = P_ALPHA_VAL.matcher(alphaScope);
-            while (am.find()) {
-                if ("alpha1".equalsIgnoreCase(am.group(1))) {
-                    sawAlpha1 = true;
-                } else {
-                    sawPartial = true;
+    private static void parseNzpCsiRs(String spScope, CellGroupType group, ParsedSignaling out) {
+        for (String nzpBlock : extractAllNamedBlocks(spScope, "nzp-CSI-RS-ResourceToAddModList")) {
+            for (String item : splitListItems(nzpBlock)) {
+                Matcher idM = P_NZP_CSI_RS_ID.matcher(item);
+                List<Integer> starts = new ArrayList<>();
+                while (idM.find()) starts.add(idM.start());
+                if (starts.isEmpty()) continue;
+                for (int k = 0; k < starts.size(); k++) {
+                    int s = starts.get(k);
+                    int e = (k + 1 < starts.size()) ? starts.get(k + 1) : item.length();
+                    String span = item.substring(s, e);
+                    Integer id = extractInt(P_NZP_CSI_RS_ID, span);
+                    Integer scram = extractInt(P_NZP_SCRAMBLING_ID, span);
+                    if (id != null) {
+                        out.nzpCsiRsEntries.add(new NzpCsiRsEntry(group, id, scram, false));
+                    }
                 }
             }
         }
-        if (sawAlpha1 && !sawPartial) {
-            out.hasPuschAlpha1 = true;
-        } else if (sawPartial) {
-            out.hasPuschPartialAlpha = true;
-        }
-
-        // 3. SR using PUCCH resource 31 (across all BWPs)
-        for (String srBlock : extractAllNamedBlocks(spCellScope, "schedulingRequestResourceToAddModList")) {
-            if (P_SR_RESOURCE_31.matcher(srBlock).find()) {
-                out.hasEricssonSr31 = true;
-                break;
-            }
-        }
-
-        // 4. PUCCH resource sets: set 0 = 0..7 and set 1 = 8..9 (across all BWPs)
-        for (String resSetsBlock : extractAllNamedBlocks(spCellScope, "resourceSetToAddModList")) {
-            Matcher setM = P_PUCCH_SET_ID.matcher(resSetsBlock);
-            int prevEnd = -1;
-            int prevId = -1;
-            while (setM.find()) {
-                if (prevId >= 0) {
-                    String chunk = resSetsBlock.substring(prevEnd, setM.start());
-                    Set<Integer> ids = extractPucchResourceListIds(chunk);
-                    if (prevId == 0 && isExactRangeSet(ids, 0, 7)) out.hasEricssonPucchSet0 = true;
-                    else if (prevId == 1 && isExactRangeSet(ids, 8, 9)) out.hasEricssonPucchSet1 = true;
-                }
+        for (String relBlock : extractAllNamedBlocks(spScope, "nzp-CSI-RS-ResourceToReleaseList")) {
+            Matcher m = P_INT_TOKEN.matcher(stripReleaseListHeader(relBlock, "nzp-CSI-RS-ResourceToReleaseList"));
+            while (m.find()) {
                 try {
-                    prevId = Integer.parseInt(setM.group(1));
-                } catch (NumberFormatException e) {
-                    prevId = -1;
-                }
-                prevEnd = setM.end();
-            }
-            if (prevId >= 0) {
-                String chunk = resSetsBlock.substring(prevEnd);
-                Set<Integer> ids = extractPucchResourceListIds(chunk);
-                if (prevId == 0 && isExactRangeSet(ids, 0, 7)) out.hasEricssonPucchSet0 = true;
-                else if (prevId == 1 && isExactRangeSet(ids, 8, 9)) out.hasEricssonPucchSet1 = true;
-            }
-        }
-        if (out.hasEricssonPucchSet0 && out.hasEricssonPucchSet1) {
-            out.hasEricssonPucchSets = true;
-        }
-
-        // 5. ZP-CSI-RS resource IDs: 12, 13, and >= 4 IDs in 16..23 (without 0), across all BWPs
-        for (String zpBlock : extractAllNamedBlocks(spCellScope, "zp-CSI-RS-ResourceToAddModList")) {
-            Matcher zpM = P_ZP_CSI_RS_ID.matcher(zpBlock);
-            while (zpM.find()) {
-                try {
-                    out.zpCsiRsIds.add(Integer.parseInt(zpM.group(1)));
+                    out.nzpCsiRsEntries.add(new NzpCsiRsEntry(group, Integer.parseInt(m.group(1)), null, true));
                 } catch (NumberFormatException ignored) {
                 }
             }
         }
-        if (isEricssonZpCsiRsSet(out.zpCsiRsIds)) {
-            out.hasEricssonZpCsiRs = true;
-        }
+    }
 
-        // 6. Beta offsets 8 / 10 / 7 (check all betaOffsets blocks and semiStatic/dynamic spans)
-        for (String betaBlock : extractAllNamedBlocks(spCellScope, "betaOffsets")) {
-            Matcher bm = P_BETA_ACK1.matcher(betaBlock);
-            java.util.List<Integer> starts = new java.util.ArrayList<>();
-            while (bm.find()) starts.add(bm.start());
-            if (starts.isEmpty()) continue;
-            for (int k = 0; k < starts.size(); k++) {
-                int s = starts.get(k);
-                int e = (k + 1 < starts.size()) ? starts.get(k + 1) : betaBlock.length();
-                String span = betaBlock.substring(s, e);
-                Integer ack1 = extractInt(P_BETA_ACK1, span);
-                Integer ack2 = extractInt(P_BETA_ACK2, span);
-                Integer ack3 = extractInt(P_BETA_ACK3, span);
-                Integer csi1 = extractInt(P_BETA_CSI1, span);
-                Integer csi2 = extractInt(P_BETA_CSI2, span);
-                if ((ack1 != null && ack1 == 8 && csi1 != null && csi1 == 10 && csi2 != null && csi2 == 7)
-                        || (ack1 != null && ack1 == 8 && ack2 != null && ack2 == 10 && ack3 != null && ack3 == 7)) {
-                    out.hasEricssonBetaOffsets = true;
-                    break;
+    private static void parseSCellAddModList(String scellListBlock, CellGroupType group, ParsedSignaling out) {
+        for (String item : splitListItems(scellListBlock)) {
+            Integer idx = extractInt(P_SCELL_INDEX, item);
+            if (idx == null) continue;
+            SCellDelta delta = new SCellDelta();
+            delta.group = group;
+            delta.sCellIndex = idx;
+            delta.release = false;
+            delta.sourceMsgType = out.msgTypeLabel;
+
+            String common = extractNamedBlock(item, "sCellConfigCommon");
+            if (common != null) {
+                Integer pci = extractInt(P_ASN_PHYS_CELL_ID, common);
+                if (pci != null && BandUtils.isValidNrPci(pci)) delta.physCellId = pci;
+                Integer arfcn = extractInt(P_ASN_ABS_FREQ_SSB, common);
+                if (arfcn != null && BandUtils.isValidNrArfcn(arfcn)) delta.ssbArfcn = arfcn;
+                ParsedSignaling tmp = new ParsedSignaling();
+                parseTddConfiguration(common, tmp);
+                delta.tddSlotPattern = tmp.tddSlotPattern;
+            }
+            if (P_LTE_CRS_RELEASE.matcher(item).find()) {
+                delta.lteCrsSetup = Boolean.FALSE;
+            } else if (P_LTE_CRS_SETUP.matcher(item).find()) {
+                delta.lteCrsSetup = Boolean.TRUE;
+            }
+            Matcher scramM = P_PDCCH_SCRAMBLING.matcher(item);
+            while (scramM.find()) {
+                try {
+                    int id = Integer.parseInt(scramM.group(1));
+                    if (id >= 0 && id <= 65535) delta.pdcchScramblingIds.add(id);
+                } catch (NumberFormatException ignored) {
                 }
             }
-            if (out.hasEricssonBetaOffsets) break;
+            if (hasDl1024QamInPdsch(item)) {
+                delta.dl1024Qam = true;
+            }
+            Matcher am = P_ALPHA_VAL.matcher(item);
+            while (am.find()) {
+                String a = am.group(1).toLowerCase(Locale.ROOT);
+                if ("alpha1".equals(a)) delta.hasPuschAlpha1 = true;
+                else if ("alpha07".equals(a)) delta.hasPuschAlpha07 = true;
+            }
+            out.scellDeltas.add(delta);
         }
+    }
 
-        // 7. SRS config: comb2, startPosition 4, sequenceId 0 (check per srs-ResourceId if present)
-        for (String srsBlock : extractAllNamedBlocks(spCellScope, "srs-ResourceToAddModList")) {
-            Matcher rm = P_SRS_RES_ID.matcher(srsBlock);
-            java.util.List<Integer> starts = new java.util.ArrayList<>();
-            while (rm.find()) starts.add(rm.start());
-            if (starts.isEmpty()) {
-                if (P_SRS_COMB2.matcher(srsBlock).find()
-                        && P_SRS_START4.matcher(srsBlock).find()
-                        && P_SRS_SEQ0.matcher(srsBlock).find()) {
-                    out.hasEricssonSrs = true;
-                    break;
+    private static void parseSCellReleaseList(String relListBlock, CellGroupType group, ParsedSignaling out) {
+        String cleaned = stripReleaseListHeader(relListBlock, "sCellToReleaseList");
+        Matcher m = P_INT_TOKEN.matcher(cleaned);
+        while (m.find()) {
+            try {
+                SCellDelta delta = new SCellDelta();
+                delta.group = group;
+                delta.sCellIndex = Integer.parseInt(m.group(1));
+                delta.release = true;
+                delta.sourceMsgType = out.msgTypeLabel;
+                out.scellDeltas.add(delta);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+    }
+
+    private static String stripReleaseListHeader(String block, String listName) {
+        String s = block.replaceFirst("(?i)^[^\\r\\n]*\\b" + Pattern.quote(listName) + "\\b[^\\r\\n]*(?:\\r?\\n|$)", "");
+        return s.replaceAll("(?im)^\\s*(?:\\[\\d+\\]\\s*[:=]\\s*|SCellIndex\\s*[:=]\\s*|NZP-CSI-RS-ResourceId\\s*[:=]\\s*|ZP-CSI-RS-ResourceId\\s*[:=]\\s*)", "");
+    }
+
+    private static Integer[] extractNrPucchDeltaFArray(String scope) {
+        Integer[] vals = new Integer[5];
+        boolean any = false;
+        Matcher m = P_NR_DELTAF.matcher(scope);
+        while (m.find()) {
+            try {
+                int idx = Integer.parseInt(m.group(1));
+                int val = Integer.parseInt(m.group(2));
+                if (idx >= 0 && idx < 5) {
+                    vals[idx] = val;
+                    any = true;
                 }
-            } else {
-                for (int k = 0; k < starts.size(); k++) {
-                    int s = starts.get(k);
-                    int e = (k + 1 < starts.size()) ? starts.get(k + 1) : srsBlock.length();
-                    String span = srsBlock.substring(s, e);
-                    if (P_SRS_COMB2.matcher(span).find()
-                            && P_SRS_START4.matcher(span).find()
-                            && P_SRS_SEQ0.matcher(span).find()) {
-                        out.hasEricssonSrs = true;
-                        break;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return any ? vals : null;
+    }
+
+    /**
+     * Synchronizes legacy summary fields on ParsedSignaling from scoped BWP/CellGroup structures
+     * without loosening BWP isolation.
+     */
+    private static void syncLegacyAggregates(ParsedSignaling out) {
+        for (BwpPucchConfig cfg : out.bwpPucchConfigs) {
+            if (cfg.deltaF != null) {
+                if (out.nrPucchDeltaF == null) out.nrPucchDeltaF = new Integer[5];
+                for (int i = 0; i < 5; i++) {
+                    if (cfg.deltaF[i] != null && out.nrPucchDeltaF[i] == null) {
+                        out.nrPucchDeltaF[i] = cfg.deltaF[i];
                     }
                 }
-                if (out.hasEricssonSrs) break;
+                out.hasAnyNrPucchDeltaF = true;
+            }
+            if (cfg.srResources.contains(31)) out.hasEricssonSr31 = true;
+            boolean hasSet0 = isExactRangeSet(cfg.resourceSets.get(0), 0, 7);
+            boolean hasSet1 = isExactRangeSet(cfg.resourceSets.get(1), 8, 9);
+            if (hasSet0) out.hasEricssonPucchSet0 = true;
+            if (hasSet1) out.hasEricssonPucchSet1 = true;
+            if (hasSet0 && hasSet1) out.hasEricssonPucchSets = true;
+        }
+
+        boolean sawAlpha1 = false;
+        boolean sawPartial = false;
+        for (BwpPuschConfig cfg : out.bwpPuschConfigs) {
+            for (String a : cfg.alphas) {
+                if ("alpha1".equals(a)) sawAlpha1 = true;
+                else sawPartial = true;
+            }
+            for (BetaOffsetGroup bg : cfg.betaGroups) {
+                Integer[] v = bg.values;
+                boolean ericssonForm1 = eqInt(v[0], 8) && eqInt(v[3], 10) && eqInt(v[5], 7);
+                boolean ericssonForm2 = eqInt(v[0], 8) && eqInt(v[1], 10) && eqInt(v[2], 7);
+                if (ericssonForm1 || ericssonForm2) {
+                    out.hasEricssonBetaOffsets = true;
+                }
+            }
+        }
+        if (sawAlpha1 && !sawPartial) out.hasPuschAlpha1 = true;
+        else if (sawPartial) out.hasPuschPartialAlpha = true;
+
+        for (BwpPdschConfig cfg : out.bwpPdschConfigs) {
+            out.pdcchDmrsScramblingIds.addAll(cfg.pdcchScramblingIds);
+            out.zpCsiRsIds.addAll(cfg.zpCsiRsAddIds);
+            if (cfg.dl1024Qam) out.dl1024Qam = true;
+            if (isEricssonZpCsiRsSet(cfg.zpCsiRsAddIds)) {
+                out.hasEricssonZpCsiRs = true;
             }
         }
 
-        // 8. MAC config combo: bitmask across all mac-CellGroupConfig blocks
-        for (String macBlock : extractAllNamedBlocks(spCellScope, "mac-CellGroupConfig")) {
-            if (P_MAC_SR_PROHIBIT_16.matcher(macBlock).find()) out.ericssonMacMask |= MAC_BIT_SR_PROHIBIT_16;
-            if (P_MAC_RETX_BSR_1280.matcher(macBlock).find()) out.ericssonMacMask |= MAC_BIT_RETX_BSR_1280;
-            if (P_MAC_PHR_PER_100.matcher(macBlock).find()) out.ericssonMacMask |= MAC_BIT_PHR_PER_100;
-            if (P_MAC_PHR_PROH_50.matcher(macBlock).find()) out.ericssonMacMask |= MAC_BIT_PHR_PROH_50;
-            if (P_MAC_PHR_PWR_DB3.matcher(macBlock).find()) out.ericssonMacMask |= MAC_BIT_PHR_PWR_DB3;
-            if (P_MAC_PHR_MODE_REAL.matcher(macBlock).find()) out.ericssonMacMask |= MAC_BIT_PHR_MODE_REAL;
-        }
-        if (isEricssonMacMask(out.ericssonMacMask)) {
-            out.hasEricssonMac = true;
+        for (SrsResourceEntry srs : out.srsResources) {
+            if (srs.comb2 && srs.startPosition4 && srs.sequenceId0) {
+                out.hasEricssonSrs = true;
+            }
         }
 
-        // 9. Aperiodic-only CSI with timeRestrictionForChannelMeasurements=notConfigured
-        for (String csiBlock : extractAllNamedBlocks(spCellScope, "csi-ReportConfigToAddModList")) {
-            if (P_CSI_APERIODIC.matcher(csiBlock).find() && P_CSI_TIME_RESTR_OFF.matcher(csiBlock).find()) {
-                out.hasCsiAperiodicNoTimeRestr = true;
-            }
-            if (P_CSI_NON_APERIODIC.matcher(csiBlock).find()) {
-                out.hasCsiNonAperiodic = true;
-            }
+        for (MacConfigSlice mac : out.macConfigs) {
+            int mask = 0;
+            if ("ms16".equalsIgnoreCase(mac.srProhibitTimer)) mask |= MAC_BIT_SR_PROHIBIT_16;
+            if ("sf1280".equalsIgnoreCase(mac.retxBsrTimer)) mask |= MAC_BIT_RETX_BSR_1280;
+            if ("sf100".equalsIgnoreCase(mac.phrPeriodicTimer)) mask |= MAC_BIT_PHR_PER_100;
+            if ("sf50".equalsIgnoreCase(mac.phrProhibitTimer)) mask |= MAC_BIT_PHR_PROH_50;
+            if ("dB3".equalsIgnoreCase(mac.phrTxPowerFactorChange)) mask |= MAC_BIT_PHR_PWR_DB3;
+            if ("real".equalsIgnoreCase(mac.phrModeOtherCg)) mask |= MAC_BIT_PHR_MODE_REAL;
+            out.ericssonMacMask |= mask;
+            if (isEricssonMacMask(mask)) out.hasEricssonMac = true;
         }
+
         if (out.hasCsiAperiodicNoTimeRestr && !out.hasCsiNonAperiodic) {
             out.hasEricssonAperiodicCsi = true;
         }
     }
 
+    private static boolean eqInt(Integer v, int target) {
+        return v != null && v == target;
+    }
+
     private static Set<Integer> extractPucchResourceListIds(String chunk) {
         String resList = extractNamedBlock(chunk, "resourceList");
         if (resList == null) return null;
-        // Strip header "resourceList" (preserving inline "{ 8, 9 }" on same line) and per-line "[0] :" / "PUCCH-ResourceId :"
         String cleaned = resList.replaceFirst("(?i)^[^\\r\\n]*\\bresourceList\\b\\s*(?:[:=]|->)?", "");
         cleaned = cleaned.replaceAll("(?im)^\\s*(?:\\[\\d+\\]\\s*[:=]\\s*|PUCCH-ResourceId\\s*[:=]\\s*)", "");
         Set<Integer> ids = new HashSet<>();
@@ -1324,7 +1946,7 @@ public final class SignalingParser {
         return ids.isEmpty() ? null : ids;
     }
 
-    private static boolean isExactRangeSet(Set<Integer> ids, int min, int max) {
+    static boolean isExactRangeSet(Set<Integer> ids, int min, int max) {
         if (ids == null || ids.size() != (max - min + 1)) return false;
         for (int i = min; i <= max; i++) {
             if (!ids.contains(i)) return false;
@@ -1333,7 +1955,7 @@ public final class SignalingParser {
     }
 
     // -----------------------------------------------------------------------
-    // Helpers: SIB1 PLMNs, Cell Identity, ASN.1 Block Scoping
+    // Helpers: SIB1 PLMNs, Cell Identity, ASN.1 Block Scoping, List Splitting
     // -----------------------------------------------------------------------
 
     private static final Pattern P_MCC_HEADER = Pattern.compile("(?i)^(?:.*->\\s*)?mcc(?:$|\\s*[:={(\\[\\s])");
@@ -1341,29 +1963,17 @@ public final class SignalingParser {
     private static final Pattern P_DIGIT_LINE = Pattern.compile("^\\s*(?:\\[\\d+\\]\\s*[:=]\\s*|MCC-MNC-Digit\\s*[:=]\\s*)?(\\d)\\s*,?\\s*$");
     private static final Pattern P_SINGLE_DIGIT = Pattern.compile("\\b(\\d)\\b");
 
-    /**
-     * Ordered PLMN list from a SIB1 ({@code plmn-IdentityInfoList} for NR or
-     * {@code plmn-IdentityList} inside {@code cellAccessRelatedInfo} for LTE), duplicates removed.
-     * Supports NSG indented arrays, braced/inline ASN.1 dumps, trailing commas, and 3GPP omitted-MCC inheritance.
-     */
-    static java.util.List<String> extractSib1Plmns(String body) {
-        java.util.List<String> out = new java.util.ArrayList<>();
+    static List<String> extractSib1Plmns(String body) {
+        List<String> out = new ArrayList<>();
         if (body == null || body.isEmpty()) return out;
         if (!body.contains("plmn-Identity") && !body.contains("cellAccessRelatedInfo")) {
             return out;
         }
 
-        // Scope strictly to SIB1 public PLMN list, excluding NPN/private lists and downstream IEs
         String scope = extractNamedBlock(body, "plmn-IdentityInfoList");
-        if (scope == null) {
-            scope = extractNamedBlock(body, "cellAccessRelatedInfo");
-        }
-        if (scope == null) {
-            scope = extractNamedBlock(body, "plmn-IdentityList");
-        }
-        if (scope == null) {
-            scope = body;
-        }
+        if (scope == null) scope = extractNamedBlock(body, "cellAccessRelatedInfo");
+        if (scope == null) scope = extractNamedBlock(body, "plmn-IdentityList");
+        if (scope == null) scope = body;
         scope = stripNamedBlocks(scope, "npn-IdentityInfoList");
 
         String[] lines = scope.split("\\r?\\n");
@@ -1378,11 +1988,9 @@ public final class SignalingParser {
 
             int headerIndent = leadingIndent(lines[i]);
             StringBuilder sb = new StringBuilder();
-
-            // Check inline digits on the same line (e.g. "mcc : { 4, 6, 0 }" or "mcc = 460")
             String afterKey = stripMccMncPrefix(t);
             if (!afterKey.isEmpty()) {
-                extractInlineDigits(afterKey, sb, isMcc ? 3 : 3);
+                extractInlineDigits(afterKey, sb, 3);
             }
 
             int j = i + 1;
@@ -1391,21 +1999,10 @@ public final class SignalingParser {
                 while (j < lines.length) {
                     String nextLine = lines[j];
                     String nextTrim = nextLine.trim();
-                    if (nextTrim.isEmpty()) {
-                        j++;
-                        continue;
-                    }
-                    if (nextTrim.equals("{")) {
-                        insideBraces = true;
-                        j++;
-                        continue;
-                    }
-                    if (nextTrim.equals("}") || nextTrim.equals("},")) {
-                        j++;
-                        break;
-                    }
-                    if (!insideBraces && leadingIndent(nextLine) <= headerIndent
-                            && !nextTrim.startsWith("[")) {
+                    if (nextTrim.isEmpty()) { j++; continue; }
+                    if (nextTrim.equals("{")) { insideBraces = true; j++; continue; }
+                    if (nextTrim.equals("}") || nextTrim.equals("},")) { j++; break; }
+                    if (!insideBraces && leadingIndent(nextLine) <= headerIndent && !nextTrim.startsWith("[")) {
                         break;
                     }
                     Matcher dm = P_DIGIT_LINE.matcher(nextTrim);
@@ -1414,7 +2011,6 @@ public final class SignalingParser {
                         j++;
                         continue;
                     }
-                    // Handle inline brace line like "{ 4, 6, 0 }" on next line
                     if (nextTrim.startsWith("{")) {
                         extractInlineDigits(nextTrim, sb, 3);
                         j++;
@@ -1426,14 +2022,10 @@ public final class SignalingParser {
             }
 
             if (isMcc) {
-                if (sb.length() == 3) {
-                    lastMcc = sb.toString();
-                }
+                if (sb.length() == 3) lastMcc = sb.toString();
             } else if (lastMcc != null && (sb.length() == 2 || sb.length() == 3)) {
                 String plmn = lastMcc + sb;
-                if (!out.contains(plmn)) {
-                    out.add(plmn);
-                }
+                if (!out.contains(plmn)) out.add(plmn);
             }
             i = j - 1;
         }
@@ -1443,30 +2035,23 @@ public final class SignalingParser {
     private static boolean isMccLine(String trimmed) {
         if (trimmed.equalsIgnoreCase("mcc")) return true;
         if (!P_MCC_HEADER.matcher(trimmed).find()) return false;
-        String lower = trimmed.toLowerCase(Locale.ROOT);
-        return !lower.contains("mcc-mnc-digit");
+        return !containsIgnoreCase(trimmed, "mcc-mnc-digit");
     }
 
     private static boolean isMncLine(String trimmed) {
         if (trimmed.equalsIgnoreCase("mnc")) return true;
         if (!P_MNC_HEADER.matcher(trimmed).find()) return false;
-        String lower = trimmed.toLowerCase(Locale.ROOT);
-        return !lower.contains("mcc-mnc-digit");
+        return !containsIgnoreCase(trimmed, "mcc-mnc-digit");
     }
 
     private static String stripMccMncPrefix(String trimmed) {
         String lower = trimmed.toLowerCase(Locale.ROOT);
         int idx = lower.lastIndexOf("mcc");
-        int len = 3;
-        if (idx < 0) {
-            idx = lower.lastIndexOf("mnc");
-        }
-        if (idx < 0) return "";
-        return trimmed.substring(idx + len).trim();
+        if (idx < 0) idx = lower.lastIndexOf("mnc");
+        return idx < 0 ? "" : trimmed.substring(idx + 3).trim();
     }
 
     private static void extractInlineDigits(String text, StringBuilder sb, int maxDigits) {
-        // Check for compact 2-3 digit number like "= 460" or ": 01"
         String cleaned = text.replaceFirst("^[:=\\s]+", "").trim();
         if (cleaned.matches("^\\d{2,3}(?:[,}\\s].*)?$")) {
             for (int k = 0; k < cleaned.length() && sb.length() < maxDigits; k++) {
@@ -1487,7 +2072,6 @@ public final class SignalingParser {
     private static void extractSib1CellId(String body, ParsedSignaling out) {
         if (body == null || body.isEmpty()) return;
 
-        // 1. Prefer SIB1 cellAccessRelatedInfo -> cellIdentity (exact 28-bit ECI / 36-bit NCI)
         String accessScope = extractNamedBlock(body, "cellAccessRelatedInfo");
         if (accessScope != null) {
             String rawCellId = extractGroup(P_CELL_ID_IE, accessScope);
@@ -1506,7 +2090,6 @@ public final class SignalingParser {
             }
         }
 
-        // 2. Fallback: NR Global Cell Identity from NSG OTA packet header
         String gci = extractGroup(P_PACKET_GCI, body);
         if (gci != null && !gci.isEmpty()) {
             String norm = gci.trim().toLowerCase(Locale.ROOT);
@@ -1528,41 +2111,30 @@ public final class SignalingParser {
         if (trimmed.isEmpty()) return null;
         String lower = trimmed.toLowerCase(Locale.ROOT);
 
-        // '00010101...'B
         int quoteB = lower.indexOf("'b");
         if (quoteB > 0) {
             int firstQuote = trimmed.indexOf('\'');
             if (firstQuote >= 0 && firstQuote < quoteB) {
                 String bits = trimmed.substring(firstQuote + 1, quoteB).replaceAll("\\s+", "");
                 if (!bits.isEmpty() && bits.length() <= 63 && bits.matches("[01]+")) {
-                    try {
-                        return Long.parseLong(bits, 2);
-                    } catch (NumberFormatException ignored) {
-                    }
+                    try { return Long.parseLong(bits, 2); } catch (NumberFormatException ignored) {}
                 }
             }
         }
-        // '12345'H or 0x12345
         int quoteH = lower.indexOf("'h");
         if (quoteH > 0) {
             int firstQuote = trimmed.indexOf('\'');
             if (firstQuote >= 0 && firstQuote < quoteH) {
                 String hex = trimmed.substring(firstQuote + 1, quoteH).replaceAll("\\s+", "");
                 if (!hex.isEmpty() && hex.length() <= 16 && hex.matches("[0-9a-fA-F]+")) {
-                    try {
-                        return Long.parseUnsignedLong(hex, 16);
-                    } catch (NumberFormatException ignored) {
-                    }
+                    try { return Long.parseUnsignedLong(hex, 16); } catch (NumberFormatException ignored) {}
                 }
             }
         }
         if (lower.startsWith("0x")) {
             String hex = lower.substring(2).split("[^0-9a-f]")[0];
             if (!hex.isEmpty() && hex.length() <= 16) {
-                try {
-                    return Long.parseUnsignedLong(hex, 16);
-                } catch (NumberFormatException ignored) {
-                }
+                try { return Long.parseUnsignedLong(hex, 16); } catch (NumberFormatException ignored) {}
             }
         }
         String beforeParen = trimmed;
@@ -1570,42 +2142,139 @@ public final class SignalingParser {
         if (parenIdx > 0) beforeParen = trimmed.substring(0, parenIdx).trim();
         String compact = beforeParen.replaceAll("\\s+", "");
         if (compact.length() >= 8 && compact.length() <= 63 && compact.matches("[01]+")) {
-            try {
-                return Long.parseLong(compact, 2);
-            } catch (NumberFormatException ignored) {
-            }
+            try { return Long.parseLong(compact, 2); } catch (NumberFormatException ignored) {}
         }
         return null;
     }
 
     /**
-     * Extracts the first named ASN.1 block (indentation-based, K&R brace, Allman brace,
-     * or NSG {@code ->} chained header). Skips explicitly released/absent entries.
+     * Splits an ASN.1 list block (e.g. uplinkBWP-ToAddModList or sCellToAddModList) into individual
+     * element blocks, preserving boundaries for [0]/[1] indented lists and braced { ... } items.
      */
+    static List<String> splitListItems(String listBlock) {
+        List<String> items = new ArrayList<>();
+        if (listBlock == null || listBlock.isEmpty()) return items;
+        String[] lines = listBlock.split("\\r?\\n");
+        if (lines.length <= 1) {
+            items.add(listBlock);
+            return items;
+        }
+
+        int listIndent = leadingIndent(lines[0]);
+        int itemIndent = -1;
+        List<Integer> bracketStarts = new ArrayList<>();
+        for (int i = 1; i < lines.length; i++) {
+            String t = lines[i].trim();
+            if (t.matches("^\\[\\d+\\].*")) {
+                int ind = leadingIndent(lines[i]);
+                if (itemIndent < 0 || ind < itemIndent) {
+                    itemIndent = ind;
+                    bracketStarts.clear();
+                    bracketStarts.add(i);
+                } else if (ind == itemIndent) {
+                    bracketStarts.add(i);
+                }
+            }
+        }
+        if (bracketStarts.size() >= 1 && itemIndent > listIndent) {
+            for (int k = 0; k < bracketStarts.size(); k++) {
+                int start = bracketStarts.get(k);
+                int end = (k + 1 < bracketStarts.size()) ? bracketStarts.get(k + 1) : lines.length;
+                StringBuilder sb = new StringBuilder();
+                for (int r = start; r < end; r++) sb.append(lines[r]).append('\n');
+                items.add(sb.toString());
+            }
+            return items;
+        }
+
+        // Fallback: brace-delimited items at depth 2 inside outer `{ ... }`
+        if (listBlock.indexOf('{') >= 0) {
+            int depth = 0;
+            int itemStart = -1;
+            int n = listBlock.length();
+            for (int i = 0; i < n; i++) {
+                char c = listBlock.charAt(i);
+                if (c == '{') {
+                    depth++;
+                    if (depth == 2) itemStart = i;
+                } else if (c == '}') {
+                    if (depth == 2 && itemStart >= 0) {
+                        items.add(listBlock.substring(itemStart, i + 1));
+                        itemStart = -1;
+                    }
+                    depth = Math.max(0, depth - 1);
+                }
+            }
+            if (!items.isEmpty()) return items;
+        }
+
+        items.add(listBlock);
+        return items;
+    }
+
     static String extractNamedBlock(String body, String fieldName) {
-        java.util.List<String> all = extractAllNamedBlocks(body, fieldName);
+        List<String> all = extractAllNamedBlocks(body, fieldName);
         return all.isEmpty() ? null : all.get(0);
     }
 
-    /**
-     * Extracts all occurrences of a named ASN.1 block (indentation-based, K&R brace, Allman brace,
-     * or NSG {@code ->} chained header). Skips explicitly released/absent entries.
-     */
-    static java.util.List<String> extractAllNamedBlocks(String body, String fieldName) {
-        java.util.List<String> blocks = new java.util.ArrayList<>();
+    private static boolean matchesFieldHeader(String line, String fieldName) {
+        int pos = 0;
+        int nameLen = fieldName.length();
+        while (pos <= line.length() - nameLen) {
+            int idx = indexOfIgnoreCase(line, fieldName, pos);
+            if (idx < 0) return false;
+            boolean leftOk = (idx == 0) || !isFieldIdentChar(line.charAt(idx - 1));
+            int end = idx + nameLen;
+            boolean rightOk = (end == line.length()) || !isFieldIdentChar(line.charAt(end));
+            if (leftOk && rightOk) return true;
+            pos = idx + 1;
+        }
+        return false;
+    }
+
+    private static int indexOfIgnoreCase(String haystack, String needle, int fromIndex) {
+        int max = haystack.length() - needle.length();
+        for (int i = fromIndex; i <= max; i++) {
+            if (haystack.regionMatches(true, i, needle, 0, needle.length())) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean isFieldIdentChar(char c) {
+        char lc = Character.toLowerCase(c);
+        return (lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9') || lc == '_' || lc == '-';
+    }
+
+    private static boolean isExplicitlyEmptyFieldLine(String line, String fieldName) {
+        int idx = indexOfIgnoreCase(line, fieldName, 0);
+        while (idx >= 0) {
+            boolean leftOk = (idx == 0) || !isFieldIdentChar(line.charAt(idx - 1));
+            int end = idx + fieldName.length();
+            boolean rightOk = (end == line.length()) || !isFieldIdentChar(line.charAt(end));
+            if (leftOk && rightOk) {
+                String tail = line.substring(end).trim().toLowerCase(Locale.ROOT);
+                if (tail.startsWith("->")) tail = tail.substring(2).trim();
+                else if (tail.startsWith(":") || tail.startsWith("=")) tail = tail.substring(1).trim();
+                return tail.startsWith("release") || tail.startsWith("null")
+                        || tail.startsWith("none") || tail.startsWith("absent");
+            }
+            idx = indexOfIgnoreCase(line, fieldName, idx + 1);
+        }
+        return false;
+    }
+
+    static List<String> extractAllNamedBlocks(String body, String fieldName) {
+        List<String> blocks = new ArrayList<>();
         if (body == null || body.isEmpty() || fieldName == null || fieldName.isEmpty()) return blocks;
         if (!containsIgnoreCase(body, fieldName)) return blocks;
-
-        Pattern headerPattern = Pattern.compile(
-                "(?i)(?:^|[^a-z0-9_-])" + Pattern.quote(fieldName) + "(?:$|[^a-z0-9_-])");
-        Pattern emptyPattern = Pattern.compile(
-                "(?i)\\b" + Pattern.quote(fieldName) + "\\b\\s*(?:[:=]|->)?\\s*(?:release|null|none|absent)\\b");
 
         String[] lines = body.split("\\r?\\n");
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i];
-            if (!headerPattern.matcher(line).find()) continue;
-            if (emptyPattern.matcher(line).find()) continue;
+            if (!matchesFieldHeader(line, fieldName)) continue;
+            if (isExplicitlyEmptyFieldLine(line, fieldName)) continue;
 
             int baseIndent = leadingIndent(line);
             int braceDepth = countChar(line, '{') - countChar(line, '}');
@@ -1630,9 +2299,7 @@ public final class SignalingParser {
                 }
                 if (!usesBraces && !checkedNextForAllman) {
                     checkedNextForAllman = true;
-                    if (trimmed.startsWith("{")) {
-                        usesBraces = true;
-                    }
+                    if (trimmed.startsWith("{")) usesBraces = true;
                 }
                 if (usesBraces) {
                     sb.append(next).append('\n');
@@ -1655,10 +2322,6 @@ public final class SignalingParser {
         return blocks;
     }
 
-    /**
-     * Strips all occurrences of named ASN.1 blocks (matching prefix, e.g. {@code sCellToAddModList}
-     * matches {@code sCellToAddModList} and {@code sCellToAddModList-r16}).
-     */
     static String stripNamedBlocks(String body, String... fieldPrefixes) {
         if (body == null || body.isEmpty() || fieldPrefixes == null || fieldPrefixes.length == 0) {
             return body;
@@ -1681,23 +2344,17 @@ public final class SignalingParser {
                 int braceDepth = countChar(line, '{') - countChar(line, '}');
                 boolean usesBraces = braceDepth > 0;
                 boolean singleLineBraced = !usesBraces && line.indexOf('{') >= 0 && line.indexOf('}') > line.indexOf('{');
-                if (singleLineBraced) {
-                    continue;
-                }
+                if (singleLineBraced) continue;
+
                 boolean checkedNextForAllman = false;
                 int j = i + 1;
                 while (j < lines.length) {
                     String next = lines[j];
                     String trimmed = next.trim();
-                    if (trimmed.isEmpty()) {
-                        j++;
-                        continue;
-                    }
+                    if (trimmed.isEmpty()) { j++; continue; }
                     if (!usesBraces && !checkedNextForAllman) {
                         checkedNextForAllman = true;
-                        if (trimmed.startsWith("{")) {
-                            usesBraces = true;
-                        }
+                        if (trimmed.startsWith("{")) usesBraces = true;
                     }
                     if (usesBraces) {
                         braceDepth += countChar(trimmed, '{') - countChar(trimmed, '}');
@@ -1740,7 +2397,7 @@ public final class SignalingParser {
     }
 
     private static boolean containsIgnoreCase(String haystack, String needle) {
-        return haystack.toLowerCase(Locale.ROOT).contains(needle.toLowerCase(Locale.ROOT));
+        return indexOfIgnoreCase(haystack, needle, 0) >= 0;
     }
 
     private static String extractPacketPlmn(String body) {
@@ -1751,7 +2408,7 @@ public final class SignalingParser {
 
         StringBuilder mcc = new StringBuilder();
         StringBuilder mnc = new StringBuilder();
-        int mode = 0; // 1 = mcc, 2 = mnc
+        int mode = 0;
         int headerIndent = -1;
 
         for (String line : lines) {
@@ -1886,8 +2543,13 @@ public final class SignalingParser {
         ParsedSignaling out = new ParsedSignaling();
         out.isTruncated = true;
         if (src != null) {
+            out.direction = src.direction;
+            out.msgTypeLabel = src.msgTypeLabel;
             out.isNrPacket = src.isNrPacket;
             out.isLtePacket = src.isLtePacket;
+            out.rawPacketPci = src.rawPacketPci;
+            out.packetPciInvalid = src.packetPciInvalid;
+            out.rawPacketFrequency = src.rawPacketFrequency;
             out.packetPci = src.packetPci;
             out.packetFrequency = src.packetFrequency;
             out.packetPlmn = src.packetPlmn;
